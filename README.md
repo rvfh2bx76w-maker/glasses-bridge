@@ -40,3 +40,5 @@ It listens on 127.0.0.1:8796; `tailscale serve` publishes it on the tailnet as
 `https://evo-x1.<tailnet>.ts.net:8796`, and only Tailscale logins listed in
 `server/config.json` get in. `server/install_evo.ps1` sets up the logon task and
 the serve rule. In the app, set Server to `wss://evo-x1.<tailnet>.ts.net:8796/glasses`.
+While the phone streams, ffmpeg decodes the video so the page at `/` shows it live;
+`/live.mjpg` is the bare live picture for a browser, VLC or OBS.

@@ -14,9 +14,13 @@ Each phone connection becomes a session folder under data/sessions with
 video.h265 (Annex-B), photos/*.jpg and events.jsonl. When the phone
 disconnects, ffmpeg (if found) copies the video into video.mp4.
 
-Status page: GET /  (JSON at /status.json, newest photo at /latest.jpg)
+Live view: while the phone streams, ffmpeg decodes the HEVC into JPEG frames.
+  GET /            status page with the live picture and numbers
+  GET /live.mjpg   live picture as MJPEG (works in an <img>, VLC, OBS)
+  GET /live.jpg    newest live frame
+  GET /status.json, /latest.jpg (newest photo)
 """
-import asyncio, base64, hashlib, html, json, os, shutil, struct, subprocess, sys, time
+import asyncio, base64, hashlib, html, json, os, queue, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,6 +57,90 @@ def annexb(length_prefixed: bytes) -> bytes:
     return bytes(out)
 
 
+def find_ffmpeg():
+    return CONFIG.get("ffmpeg") or shutil.which("ffmpeg")
+
+
+class LiveDecoder:
+    """Feeds Annex-B HEVC to ffmpeg and keeps the newest decoded JPEG frame.
+
+    Never blocks the WebSocket: if ffmpeg falls behind, whole access units are
+    dropped until the next keyframe.
+    """
+    latest = None          # newest JPEG bytes
+    seq = 0                # bumps on every new frame
+    lock = threading.Lock()
+
+    def __init__(self, ff):
+        self.q = queue.Queue(maxsize=60)
+        self.skip_to_key = False
+        self.proc = subprocess.Popen(
+            [ff, "-loglevel", "error",
+             "-probesize", "32", "-analyzeduration", "0", "-blocksize", "2048",
+             "-f", "hevc", "-i", "pipe:0",
+             "-an", "-vf", "scale=-2:720", "-q:v", "5", "-f", "mjpeg", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        threading.Thread(target=self._writer, daemon=True).start()
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def feed(self, data: bytes, keyframe: bool):
+        if self.skip_to_key and not keyframe:
+            return
+        try:
+            self.q.put_nowait(data)
+            self.skip_to_key = False
+        except queue.Full:
+            self.skip_to_key = True
+
+    def _writer(self):
+        try:
+            while True:
+                data = self.q.get()
+                if data is None:
+                    break
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+
+    def _reader(self):
+        buf = bytearray()
+        out = self.proc.stdout
+        while True:
+            chunk = out.read1(65536) if hasattr(out, "read1") else out.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                start = buf.find(b"\xff\xd8")
+                end = buf.find(b"\xff\xd9", start + 2) if start >= 0 else -1
+                if start < 0 or end < 0:
+                    if start > 0:
+                        del buf[:start]
+                    break
+                jpg = bytes(buf[start:end + 2])
+                del buf[:end + 2]
+                with LiveDecoder.lock:
+                    LiveDecoder.latest = jpg
+                    LiveDecoder.seq += 1
+
+    def close(self):
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
 class Session:
     def __init__(self, peer):
         self.dir = DATA / time.strftime("%Y%m%d-%H%M%S")
@@ -60,7 +148,25 @@ class Session:
         self.video = open(self.dir / "video.h265", "wb")
         self.events = open(self.dir / "events.jsonl", "a", encoding="utf-8")
         self.have_params = False
+        self.live = None
+        self.live_failed = False
         self.event({"type": "open", "peer": peer})
+
+    def to_live(self, data: bytes, keyframe: bool):
+        if self.live is None and not self.live_failed:
+            ff = find_ffmpeg()
+            if not ff:
+                self.live_failed = True
+                log("no ffmpeg found, so no live view; set \"ffmpeg\" in config.json")
+                return
+            try:
+                self.live = LiveDecoder(ff)
+            except OSError as e:
+                self.live_failed = True
+                log(f"live view could not start ffmpeg: {e}")
+                return
+        if self.live:
+            self.live.feed(data, keyframe)
 
     def event(self, obj):
         obj.setdefault("at", time.time())
@@ -73,12 +179,17 @@ class Session:
         kind, flags = data[0], data[1]
         payload = data[10:]
         if kind == 2:
-            self.video.write(annexb(payload))
+            nal = annexb(payload)
+            self.video.write(nal)
             self.have_params = True
+            self.to_live(nal, True)
         elif kind == 1:
             if not self.have_params and not (flags & 1):
                 return
-            self.video.write(annexb(payload))
+            nal = annexb(payload)
+            self.video.write(nal)
+            if self.have_params:
+                self.to_live(nal, bool(flags & 1))
             state["frames"] += 1
             state["bytes"] += len(payload)
         elif kind == 3:
@@ -89,11 +200,13 @@ class Session:
             self.event({"type": "photo", "file": p.name, "bytes": len(payload)})
 
     def close(self):
+        if self.live:
+            self.live.close()
         self.video.close()
         self.event({"type": "close", "frames": state["frames"]})
         self.events.close()
         src = self.dir / "video.h265"
-        ff = shutil.which("ffmpeg") or CONFIG.get("ffmpeg")
+        ff = find_ffmpeg()
         if ff and src.stat().st_size > 0:
             fps = str((state.get("hello") or {}).get("video", {}).get("fps", 15))
             try:
@@ -174,20 +287,56 @@ def allowed(headers):
 
 
 def status_page():
-    s = state
     sessions = sorted([p.name for p in DATA.iterdir() if p.is_dir()], reverse=True)[:10]
     rows = "".join(f"<li>{html.escape(n)}</li>" for n in sessions) or "<li>none yet</li>"
-    stats = s["stats"] or {}
-    img = '<img src="/latest.jpg" style="max-width:100%;max-height:360px">' if (ROOT / "data" / "latest.jpg").exists() else "<p>No photo yet.</p>"
     return f"""<!doctype html><meta name=viewport content="width=device-width">
-<meta http-equiv=refresh content=2><title>Glasses Bridge receiver</title>
-<body style="font-family:system-ui;max-width:640px;margin:2em auto">
-<h2>Glasses Bridge receiver</h2>
-<p><b>Phone:</b> {"connected" if s["connected"] else "not connected"}</p>
-<p><b>Frames this run:</b> {s["frames"]} &nbsp; <b>Phone fps:</b> {stats.get("fps", "-")}
- &nbsp; <b>Rate:</b> {int(stats.get("bytesPerSecond", 0)) // 1024} KB/s &nbsp; <b>Photos:</b> {s["photos"]}</p>
-{img}<h3>Recent sessions</h3><ul>{rows}</ul>
-<p style="color:#888">Files: {html.escape(str(DATA))}</p></body>""".encode()
+<title>Glasses Bridge live</title>
+<body style="font-family:system-ui;max-width:960px;margin:1.5em auto;padding:0 1em">
+<h2>Glasses Bridge live</h2>
+<p id=line>Loading...</p>
+<div style="background:#111;min-height:200px;display:flex;align-items:center;justify-content:center">
+<img id=live src="/live.mjpg" style="max-width:100%;max-height:80vh" alt="Live picture shows here while the glasses stream">
+</div>
+<p><a href="/live.mjpg">Live picture alone</a> (also opens in VLC or OBS)</p>
+<h3>Newest photo</h3><img id=photo style="max-width:100%;max-height:360px">
+<h3>Recent sessions</h3><ul>{rows}</ul>
+<p style="color:#888">Files: {html.escape(str(DATA))}</p>
+<script>
+let lastSeq = -1;
+async function tick() {{
+  try {{
+    const s = await (await fetch('/status.json', {{cache:'no-store'}})).json();
+    const st = s.stats || {{}};
+    document.getElementById('line').textContent =
+      (s.connected ? 'Phone connected' : 'Phone not connected') +
+      ' | frames ' + s.frames + ' | phone fps ' + (st.fps ?? '-') +
+      ' | ' + Math.round((st.bytesPerSecond || 0) / 1024) + ' KB/s | photos ' + s.photos;
+    if (s.photos !== lastSeq) {{ lastSeq = s.photos; document.getElementById('photo').src = '/latest.jpg?' + Date.now(); }}
+    const img = document.getElementById('live');
+    if (s.connected && s.live_seq > 0 && img.dataset.on !== '1') {{ img.dataset.on = '1'; img.src = '/live.mjpg?' + Date.now(); }}
+    if (!s.connected) img.dataset.on = '0';
+  }} catch (e) {{ document.getElementById('line').textContent = 'Receiver not answering'; }}
+}}
+tick(); setInterval(tick, 2000);
+</script></body>""".encode()
+
+
+async def mjpeg(writer):
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+                 b"Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+    await writer.drain()
+    last, idle = -1, 0.0
+    while idle < 30:  # end after 30 s with no new frame; the page reopens it
+        with LiveDecoder.lock:
+            seq, jpg = LiveDecoder.seq, LiveDecoder.latest
+        if jpg is not None and seq != last:
+            last, idle = seq, 0.0
+            writer.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                         str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+            await writer.drain()
+        else:
+            idle += 0.03
+        await asyncio.sleep(0.03)
 
 
 async def handle(reader, writer):
@@ -202,11 +351,17 @@ async def handle(reader, writer):
         if path.split("?")[0] == "/glasses" and headers.get("upgrade", "").lower() == "websocket":
             await websocket(reader, writer, headers, login)
             return
-        if path == "/status.json":
-            http(writer, "200 OK", "application/json", json.dumps(state, default=str).encode())
-        elif path == "/latest.jpg" and (ROOT / "data" / "latest.jpg").exists():
+        route = path.split("?")[0]
+        if route == "/status.json":
+            body = dict(state, live_seq=LiveDecoder.seq)
+            http(writer, "200 OK", "application/json", json.dumps(body, default=str).encode())
+        elif route == "/live.mjpg":
+            await mjpeg(writer)
+        elif route == "/live.jpg" and LiveDecoder.latest:
+            http(writer, "200 OK", "image/jpeg", LiveDecoder.latest)
+        elif route == "/latest.jpg" and (ROOT / "data" / "latest.jpg").exists():
             http(writer, "200 OK", "image/jpeg", (ROOT / "data" / "latest.jpg").read_bytes())
-        elif path in ("/", "/index.html"):
+        elif route in ("/", "/index.html"):
             http(writer, "200 OK", "text/html; charset=utf-8", status_page())
         else:
             http(writer, "404 Not Found", "text/plain", b"Not found.\n")
