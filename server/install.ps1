@@ -4,6 +4,7 @@
 #
 # What it does:
 #   1. Optionally moves the repo to a tag or branch (-Ref). server\config.json is never touched.
+#      The new code is used from the next run: after -Ref, run the installer once more.
 #   2. Registers ONE scheduled task, "GlassesBridge", running bridge.py on 127.0.0.1:8796:
 #      starts at boot (if allowed) and at logon, re-checks every 2 minutes (a second copy
 #      never starts), and restarts after a crash.
@@ -62,14 +63,15 @@ try {
     $boot = New-ScheduledTaskTrigger -AtStartup
     $who = New-ScheduledTaskPrincipal -UserId $me -LogonType S4U -RunLevel Limited
     Register-ScheduledTask -TaskName $name -Action $action -Trigger @($boot, $logon, $watch) `
-        -Principal $who -Settings $settings -Force | Out-Null
+        -Principal $who -Settings $settings -Force -ErrorAction Stop | Out-Null
     $mode = "starts at boot, no logon needed"
 } catch {
     $who = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $name -Action $action -Trigger @($logon, $watch) `
-        -Principal $who -Settings $settings -Force | Out-Null
+        -Principal $who -Settings $settings -Force -ErrorAction Stop | Out-Null
     $mode = "starts at logon (run this once from an admin PowerShell to start at boot)"
 }
+if (-not (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) { throw "task $name was not created" }
 Say "task $name registered: $mode"
 
 # 4. retire the old two-service setup
@@ -97,6 +99,10 @@ for ($i = 0; $i -lt 20; $i++) {
     } catch {}
 }
 if ($ok) { Say "healthy: version $($h.version) on 127.0.0.1:$port" }
-else { Say "NOT healthy; last log lines:"; Get-Content (Join-Path $repo "data\bridge.log") -Tail 20 -ErrorAction SilentlyContinue }
+else {
+    Say "NOT healthy; last log lines:"
+    Get-Content (Join-Path $repo "data\bridge.log") -Tail 20 -ErrorAction SilentlyContinue
+    exit 1
+}
 $tail = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -like "100.*" }
 if ($tail) { Say "tailnet: port $port is published" } else { Say "tailnet: port $port is NOT published yet" }
