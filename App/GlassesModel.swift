@@ -25,6 +25,9 @@ final class GlassesModel: ObservableObject {
     @Published var socketState = "off"
     @Published var lastError: String?
     @Published var lastPhoto: UIImage?
+    @Published var screenState = ""
+    @Published var screenText = ""
+    @Published var screenBusy = false
 
     private var session: DeviceSession?
     private var camera: MWDATCamera.Camera?
@@ -48,6 +51,9 @@ final class GlassesModel: ObservableObject {
 
     func start() {
         guard watchers.isEmpty else { return }
+        socket.onMessage = { [weak self] type, payload in
+            Task { @MainActor in self?.serverMessage(type, payload) }
+        }
         socket.onState = { [weak self] state in
             Task { @MainActor in self?.socketChanged(state) }
         }
@@ -298,6 +304,38 @@ final class GlassesModel: ObservableObject {
             guard !Task.isCancelled, let self, let u = self.serverURL else { return }
             self.socketState = "reconnecting"
             self.socket.connect(url: u, token: self.serverToken)
+        }
+    }
+
+    // MARK: Read screen
+
+    /// Point the glasses at a screen and hold still: the server keeps the next
+    /// 2 seconds of video, stacks the frames to remove moiré, and reads the text.
+    func readScreen() {
+        guard streamRunning, socketState == "connected" else {
+            screenState = "Start video and connect to the server first."
+            return
+        }
+        screenBusy = true
+        screenState = "Hold still for 2 seconds..."
+        socket.requestScreenCapture(seconds: 2)
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard let self, self.screenBusy else { return }
+            self.screenState = "Reading..."
+        }
+    }
+
+    private func serverMessage(_ type: String, _ payload: [String: Any]) {
+        guard type == "screen.result" else { return }
+        screenBusy = false
+        let text = payload["text"] as? String ?? ""
+        let error = payload["error"] as? String
+        if (payload["state"] as? String) == "done" {
+            screenText = text.isEmpty ? "(no text found)" : text
+            screenState = error ?? "Done. Copy it below or see the picture on the EVO-X1 page."
+        } else {
+            screenState = "Did not work: " + (error ?? "unknown problem")
         }
     }
 

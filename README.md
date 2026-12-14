@@ -42,3 +42,22 @@ It listens on 127.0.0.1:8796; `tailscale serve` publishes it on the tailnet as
 the serve rule. In the app, set Server to `wss://evo-x1.<tailnet>.ts.net:8796/glasses`.
 While the phone streams, ffmpeg decodes the video so the page at `/` shows it live;
 `/live.mjpg` is the bare live picture for a browser, VLC or OBS.
+
+### Read screen (moiré-free text capture)
+
+Pointing a camera at a monitor gives rainbow ripples (moiré) and refresh bands
+that wreck OCR. `server/screenread.py` fixes that with burst stacking: the
+receiver keeps about 2 seconds of video after you trigger it, lines every frame
+up on the first (phase correlation on low-pass-weighted tiles, then a
+shift/turn/zoom fit), places them on a 2x grid and averages them. The text
+stays put while the moiré, banding and noise average away; then Tesseract reads
+it. On the synthetic moiré test clip, Tesseract read 0% of the words from one
+frame and 81% from the stack.
+
+Trigger it with **Read screen** in the app (0.2.0+) or on the page at `/`.
+Hold your head still for the 2 seconds. Results: the page (text + stacked
+picture), `/screen/status.json`, `/screen/stack.png`, `/screen/text.txt`, the app,
+and `data/sessions/<time>/screens/<id>/`. Needs numpy and Pillow in the
+receiver's Python (only for this feature) and Tesseract (path in config.json as
+`"tesseract"`, or found in Program Files). By hand on any video:
+`python server/screenread.py video.h265 --first 0 --count 50 --out out --ocr-single`.

@@ -11,6 +11,8 @@ import Foundation
 /// limit, when the link is slow; the next keyframe recovers the picture.
 final class BridgeSocket: @unchecked Sendable {
     var onState: ((String) -> Void)?
+    /// Text envelopes from the server: (type, payload). Called off the main thread.
+    var onMessage: ((String, [String: Any]) -> Void)?
 
     private let lock = NSLock()
     private var task: URLSessionWebSocketTask?
@@ -70,6 +72,13 @@ final class BridgeSocket: @unchecked Sendable {
                                               "bytesPerSecond": bytesPerSecond])
     }
 
+    /// Ask the server to keep the next few seconds of video, stack the frames
+    /// to wipe out screen moiré, and read the text. The answer comes back as a
+    /// "screen.result" envelope through onMessage.
+    func requestScreenCapture(seconds: Double) {
+        sendEnvelope(type: "screen.capture", payload: ["seconds": seconds])
+    }
+
     // MARK: Internals
 
     private func sendBinary(kind: UInt8, keyframe: Bool, pts: Int64, payload: Data) {
@@ -103,8 +112,13 @@ final class BridgeSocket: @unchecked Sendable {
         t.receive { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success:
-                // Server messages (job.readback etc.) are handled in a later build.
+            case .success(let message):
+                if case .string(let text) = message,
+                   let data = text.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let type = obj["type"] as? String {
+                    self.onMessage?(type, obj["payload"] as? [String: Any] ?? [:])
+                }
                 self.receive(on: t)
             case .failure:
                 self.fail(t)

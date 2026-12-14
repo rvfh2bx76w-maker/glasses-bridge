@@ -11,6 +11,8 @@ JSON envelope: `{ "v": 1, "type": "...", "id": "<uuid>", "ts": <ms>, "payload": 
 |---|---|---|
 | hello | phone | app, version, video { codec: "hvc1", fps } |
 | stats | phone | frames, fps, bytesPerSecond (once a second while streaming) |
+| screen.capture | phone | seconds (default 2): keep the next few seconds of video and read the screen in it |
+| screen.result | server | id, state ("done" or "failed"), text (OCR), error |
 | job.submit / job.readback / job.decision / job.status | either | the hub contract (later build) |
 
 ## Binary messages

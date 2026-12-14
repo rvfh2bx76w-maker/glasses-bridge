@@ -19,6 +19,14 @@ Live view: while the phone streams, ffmpeg decodes the HEVC into JPEG frames.
   GET /live.mjpg   live picture as MJPEG (works in an <img>, VLC, OBS)
   GET /live.jpg    newest live frame
   GET /status.json, /latest.jpg (newest photo)
+
+Screen text capture (screenread.py): point the glasses at a screen, hold
+still, and trigger it with the page's Read screen button, POST /screen/capture,
+or the phone's {"type": "screen.capture"} envelope. The receiver keeps the
+next ~2 s of video, lines the frames up, averages them to wipe out moiré,
+and runs Tesseract OCR. Results go to the session's screens/ folder, the page,
+/screen/status.json, and back to the phone as a "screen.result" envelope.
+  GET /screen/stack.png, /screen/single.png, /screen/text.txt  newest result
 """
 import asyncio, base64, hashlib, html, json, os, queue, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
@@ -33,6 +41,9 @@ DATA.mkdir(parents=True, exist_ok=True)
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 START = b"\x00\x00\x00\x01"
 
+SCREEN = {"state": "idle", "id": None, "text": None, "error": None, "result": None,
+          "folder": None, "started": None}
+current = {"sess": None}
 state = {"connected": False, "session": None, "hello": None, "stats": None,
          "frames": 0, "bytes": 0, "photos": 0, "since": None, "last_error": None}
 
@@ -148,6 +159,11 @@ class Session:
         self.video = open(self.dir / "video.h265", "wb")
         self.events = open(self.dir / "events.jsonl", "a", encoding="utf-8")
         self.have_params = False
+        self.params = b""      # newest parameter sets (Annex-B)
+        self.gop = []          # access units since the newest keyframe
+        self.cap = None        # screen capture in progress
+        self.loop = None       # set by websocket(): lets the worker reply to the phone
+        self.writer = None
         self.live = None
         self.live_failed = False
         self.event({"type": "open", "peer": peer})
@@ -182,6 +198,7 @@ class Session:
             nal = annexb(payload)
             self.video.write(nal)
             self.have_params = True
+            self.params = nal
             self.to_live(nal, True)
         elif kind == 1:
             if not self.have_params and not (flags & 1):
@@ -190,6 +207,14 @@ class Session:
             self.video.write(nal)
             if self.have_params:
                 self.to_live(nal, bool(flags & 1))
+            if flags & 1:
+                self.gop = [nal]
+            elif self.gop and len(self.gop) < 900:
+                self.gop.append(nal)
+            if self.cap is not None:
+                self.cap["aus"].append(nal)
+                if time.time() >= self.cap["until"] or len(self.cap["aus"]) > 600:
+                    self.finish_capture()
             state["frames"] += 1
             state["bytes"] += len(payload)
         elif kind == 3:
@@ -199,7 +224,72 @@ class Session:
             shutil.copyfile(p, ROOT / "data" / "latest.jpg")
             self.event({"type": "photo", "file": p.name, "bytes": len(payload)})
 
+    def start_capture(self, seconds=None, source="page"):
+        """Keep the next few seconds of video for a screen text capture."""
+        if self.cap is not None or SCREEN["state"] in ("capturing", "working"):
+            return False, "A screen capture is already running."
+        if not self.params or not self.gop:
+            return False, "No video yet. Start video in the app first."
+        seconds = float(seconds or CONFIG.get("screen_seconds", 2.0))
+        seconds = max(0.5, min(seconds, 8.0))
+        cid = time.strftime("%H%M%S")
+        # decode from the newest keyframe, skip the frames from before the trigger
+        self.cap = {"id": cid, "skip": len(self.gop), "aus": list(self.gop),
+                    "until": time.time() + seconds, "source": source}
+        SCREEN.update(state="capturing", id=cid, text=None, error=None, result=None,
+                      folder=None, started=time.time())
+        self.event({"type": "screen.capture", "id": cid, "seconds": seconds, "source": source})
+        log(f"screen capture {cid} started from {source} ({seconds:.1f} s)")
+        return True, cid
+
+    def finish_capture(self):
+        cap, self.cap = self.cap, None
+        folder = self.dir / "screens" / cap["id"]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "clip.h265").write_bytes(self.params + b"".join(cap["aus"]))
+        count = len(cap["aus"]) - cap["skip"]
+        SCREEN.update(state="working", folder=str(folder))
+        threading.Thread(target=self._screen_worker, args=(cap, folder, count),
+                         daemon=True).start()
+
+    def _screen_worker(self, cap, folder, count):
+        try:
+            import screenread  # numpy + Pillow; only needed for this feature
+            ff = find_ffmpeg()
+            if not ff:
+                raise RuntimeError("ffmpeg not found")
+            tess = screenread.find_tesseract(CONFIG.get("tesseract"))
+            if count < 5:
+                raise RuntimeError(f"only {count} frames came in; hold still a bit longer")
+            res = screenread.process(ff, folder / "clip.h265", folder, cap["skip"], count, tess)
+            for name in ("stack.png", "single.png", "text.txt"):
+                if (folder / name).exists():
+                    shutil.copyfile(folder / name, ROOT / "data" / f"screen_{name}")
+            SCREEN.update(state="done", text=res.get("text"), result=res,
+                          error=res.get("ocr_error") or (None if tess else "Tesseract not found, so no text"))
+            log(f"screen capture {cap['id']}: {res['aligned']}/{res['frames']} frames lined up, "
+                f"{len(res.get('text') or '')} characters read, {res['stack_seconds']} s")
+        except Exception as e:
+            SCREEN.update(state="failed", error=str(e))
+            log(f"screen capture {cap['id']} failed: {e!r}")
+        self.event({"type": "screen.result", "id": cap["id"], "state": SCREEN["state"],
+                    "chars": len(SCREEN.get("text") or ""), "error": SCREEN["error"]})
+        self.reply_phone("screen.result", {"id": cap["id"], "state": SCREEN["state"],
+                                           "text": SCREEN.get("text") or "", "error": SCREEN["error"]})
+
+    def reply_phone(self, typ, payload):
+        if not (self.loop and self.writer):
+            return
+        msg = json.dumps({"v": 1, "type": typ, "id": f"srv-{time.time():.3f}", "ts": time.time(),
+                          "payload": payload}).encode()
+        try:
+            self.loop.call_soon_threadsafe(self.writer.write, frame(0x1, msg))
+        except RuntimeError:
+            pass  # phone already gone
+
     def close(self):
+        if self.cap is not None:
+            self.finish_capture()
         if self.live:
             self.live.close()
         self.video.close()
@@ -298,6 +388,17 @@ def status_page():
 <img id=live src="/live.mjpg" style="max-width:100%;max-height:80vh" alt="Live picture shows here while the glasses stream">
 </div>
 <p><a href="/live.mjpg">Live picture alone</a> (also opens in VLC or OBS)</p>
+<h3>Read a screen</h3>
+<p>Look at the screen, hold your head still, then press the button. It keeps about 2 seconds
+of video, lines the frames up and averages them so the moiré fades, then reads the text.</p>
+<p><button id=read style="font-size:1.1em;padding:.5em 1.2em" onclick="readScreen()">Read screen</button>
+<span id=sline style="margin-left:1em"></span></p>
+<div id=sres style="display:none">
+<pre id=stext style="white-space:pre-wrap;background:#f4f4f4;padding:.8em;border-radius:6px"></pre>
+<button onclick="navigator.clipboard.writeText(document.getElementById('stext').textContent)">Copy text</button>
+<p><a id=slink href="/screen/stack.png" target=_blank><img id=simg style="max-width:100%;max-height:60vh"></a><br>
+<small>Stacked picture (tap for full size). <a href="/screen/single.png" target=_blank>One frame, for comparison</a></small></p>
+</div>
 <h3>Newest photo</h3><img id=photo style="max-width:100%;max-height:360px">
 <h3>Recent sessions</h3><ul>{rows}</ul>
 <p style="color:#888">Files: {html.escape(str(DATA))}</p>
@@ -317,7 +418,36 @@ async function tick() {{
     if (!s.connected) img.dataset.on = '0';
   }} catch (e) {{ document.getElementById('line').textContent = 'Receiver not answering'; }}
 }}
-tick(); setInterval(tick, 2000);
+async function readScreen() {{
+  const line = document.getElementById('sline');
+  const r = await fetch('/screen/capture', {{method:'POST'}});
+  const j = await r.json();
+  line.textContent = j.ok ? 'Hold still...' : j.error;
+}}
+let lastScreen = null;
+async function screenTick() {{
+  try {{
+    const s = await (await fetch('/screen/status.json', {{cache:'no-store'}})).json();
+    const line = document.getElementById('sline');
+    const btn = document.getElementById('read');
+    btn.disabled = s.state === 'capturing' || s.state === 'working';
+    if (s.state === 'capturing') line.textContent = 'Hold still...';
+    else if (s.state === 'working') line.textContent = 'Lining up frames and reading...';
+    else if (s.state === 'failed') line.textContent = 'Did not work: ' + s.error;
+    else if (s.state === 'done') {{
+      const r = s.result || {{}};
+      line.textContent = 'Done: ' + (r.aligned ?? '?') + ' of ' + (r.frames ?? '?') + ' frames lined up' +
+        (s.error ? ' (' + s.error + ')' : '');
+      if (lastScreen !== s.id) {{
+        lastScreen = s.id;
+        document.getElementById('sres').style.display = '';
+        document.getElementById('stext').textContent = s.text || '(no text found)';
+        document.getElementById('simg').src = '/screen/stack.png?' + Date.now();
+      }}
+    }}
+  }} catch (e) {{}}
+}}
+tick(); setInterval(tick, 2000); screenTick(); setInterval(screenTick, 700);
 </script></body>""".encode()
 
 
@@ -361,6 +491,27 @@ async def handle(reader, writer):
             http(writer, "200 OK", "image/jpeg", LiveDecoder.latest)
         elif route == "/latest.jpg" and (ROOT / "data" / "latest.jpg").exists():
             http(writer, "200 OK", "image/jpeg", (ROOT / "data" / "latest.jpg").read_bytes())
+        elif route == "/screen/capture" and method in ("POST", "GET"):
+            sess = current["sess"]
+            if sess is None:
+                ok_, msg = False, "Phone not connected."
+            else:
+                secs = None
+                if "seconds=" in path:
+                    try:
+                        secs = float(path.split("seconds=")[1].split("&")[0])
+                    except ValueError:
+                        pass
+                ok_, msg = sess.start_capture(secs, "page")
+            http(writer, "200 OK" if ok_ else "409 Conflict", "application/json",
+                 json.dumps({"ok": ok_, "id" if ok_ else "error": msg}).encode())
+        elif route == "/screen/status.json":
+            http(writer, "200 OK", "application/json", json.dumps(SCREEN, default=str).encode())
+        elif route in ("/screen/stack.png", "/screen/single.png", "/screen/text.txt") and \
+                (ROOT / "data" / ("screen_" + route.rsplit("/", 1)[1])).exists():
+            name = route.rsplit("/", 1)[1]
+            ctype = "text/plain; charset=utf-8" if name.endswith(".txt") else "image/png"
+            http(writer, "200 OK", ctype, (ROOT / "data" / ("screen_" + name)).read_bytes())
         elif route in ("/", "/index.html"):
             http(writer, "200 OK", "text/html; charset=utf-8", status_page())
         else:
@@ -385,6 +536,8 @@ async def websocket(reader, writer, headers, login):
                   f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
     await writer.drain()
     sess = Session(login)
+    sess.loop, sess.writer = asyncio.get_running_loop(), writer
+    current["sess"] = sess
     state.update(connected=True, session=sess.dir.name, frames=0, bytes=0, photos=0,
                  since=time.time(), stats=None, hello=None)
     log(f"phone connected ({login}) -> {sess.dir.name}")
@@ -408,11 +561,18 @@ async def websocket(reader, writer, headers, login):
                     state["hello"] = msg.get("payload")
                 elif t == "stats":
                     state["stats"] = msg.get("payload")
+                elif t == "screen.capture":
+                    ok_, info = sess.start_capture((msg.get("payload") or {}).get("seconds"), "phone")
+                    if not ok_:
+                        sess.reply_phone("screen.result", {"state": "failed", "text": "", "error": info})
                 sess.event({"type": t, "payload": msg.get("payload")})
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
     finally:
         state["connected"] = False
+        if current["sess"] is sess:
+            current["sess"] = None
+        sess.writer = None
         log(f"phone disconnected: {state['frames']} frames, {state['photos']} photos")
         await asyncio.get_running_loop().run_in_executor(None, sess.close)
 
