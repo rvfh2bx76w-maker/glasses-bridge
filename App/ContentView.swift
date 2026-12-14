@@ -100,6 +100,18 @@ struct ContentView: View {
                     }
                 }
 
+                Section("Read a screen") {
+                    Button(glasses.screenBusy ? "Reading..." : "Read screen") { glasses.readScreen() }
+                        .disabled(glasses.screenBusy || !glasses.streamRunning || glasses.socketState != "connected")
+                    if !glasses.screenState.isEmpty {
+                        Text(glasses.screenState).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if !glasses.screenText.isEmpty {
+                        Text(glasses.screenText).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                        Button("Copy text") { UIPasteboard.general.string = glasses.screenText }
+                    }
+                }
+
                 Section("Server (optional)") {
                     TextField("wss://evo-x1.your-tailnet.ts.net/glasses", text: $serverURL)
                         .textInputAutocapitalization(.never)
