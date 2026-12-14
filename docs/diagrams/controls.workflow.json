@@ -1,0 +1,58 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Glasses controls: List it, start to finish",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "legend": {"mode": "hidden"},
+    "output": ".archify/workflow-glasses-controls-20261213/glasses-controls.html"
+  },
+  "lanes": [
+    {"id": "you", "label": "You (glasses)"},
+    {"id": "phone", "label": "iPhone app"},
+    {"id": "conductor", "label": "Conductor on EVO-X1"},
+    {"id": "module", "label": "list-it on EVO-X1"}
+  ],
+  "phases": [
+    {"id": "start", "label": "Start", "fromCol": 0, "toCol": 1},
+    {"id": "capture", "label": "Photos + description", "fromCol": 2, "toCol": 3, "variant": "emphasis"},
+    {"id": "result", "label": "Work + readback", "fromCol": 4, "toCol": 5},
+    {"id": "decide", "label": "Your call", "fromCol": 6, "toCol": 6, "variant": "dashed"}
+  ],
+  "mainPath": ["wake", "ears", "pick", "photos", "count", "talk", "send", "draft", "readback", "voice", "decide", "gate", "kept"],
+  "nodes": [
+    {"id": "wake", "lane": "you", "col": 0, "type": "external", "label": "Wake", "sublabel": "double-press or Hey Meta"},
+    {"id": "photos", "lane": "you", "col": 2, "type": "external", "label": "Take photos", "sublabel": "say photo or press capture"},
+    {"id": "talk", "lane": "you", "col": 3, "type": "external", "label": "Describe it", "sublabel": "4 s of quiet ends it"},
+    {"id": "decide", "lane": "you", "col": 6, "type": "external", "label": "Your call", "sublabel": "go, stop, edit, retake"},
+    {"id": "ears", "lane": "phone", "col": 1, "type": "frontend", "label": "Ears + buttons", "sublabel": "glasses mic, capture, touchpad"},
+    {"id": "voice", "lane": "phone", "col": 5, "type": "frontend", "label": "Voice + tones", "sublabel": "spoken in the glasses", "tag": "notification if away"},
+    {"id": "pick", "lane": "conductor", "col": 1, "type": "backend", "label": "Pick module", "sublabel": "list it or make a part"},
+    {"id": "count", "lane": "conductor", "col": 2, "type": "backend", "label": "Count photos", "sublabel": "done or hold ends, 3 to 8"},
+    {"id": "send", "lane": "conductor", "col": 3, "type": "backend", "label": "Send", "sublabel": "3 s to say wait"},
+    {"id": "readback", "lane": "conductor", "col": 5, "type": "backend", "label": "Readback", "sublabel": "title, price, question"},
+    {"id": "gate", "lane": "conductor", "col": 6, "type": "security", "label": "Go gate", "sublabel": "spoken yes required", "tag": "nothing posts"},
+    {"id": "draft", "lane": "module", "col": 4, "type": "cloud", "label": "Draft listing", "sublabel": "identify, sold comps, price", "tag": "status every 30 s"},
+    {"id": "kept", "lane": "module", "col": 6, "type": "database", "label": "Draft kept", "sublabel": "ready, never auto-posted"}
+  ],
+  "edges": [
+    {"id": "e-wake", "from": "wake", "to": "ears"},
+    {"id": "e-pick", "from": "ears", "to": "pick", "label": "list it", "variant": "emphasis"},
+    {"id": "e-cap", "from": "pick", "to": "count"},
+    {"id": "e-photos", "from": "photos", "to": "count", "label": "photo"},
+    {"id": "e-talk", "from": "talk", "to": "send", "label": "words"},
+    {"id": "e-desc", "from": "count", "to": "send", "label": "done"},
+    {"id": "e-submit", "from": "send", "to": "draft", "label": "job.submit", "variant": "emphasis"},
+    {"id": "e-rb", "from": "draft", "to": "readback", "label": "job.readback", "variant": "emphasis"},
+    {"id": "e-say", "from": "readback", "to": "voice", "label": "speak"},
+    {"id": "e-hear", "from": "voice", "to": "decide"},
+    {"id": "e-go", "from": "decide", "to": "gate", "label": "go + yes", "variant": "security"},
+    {"id": "e-dec", "from": "gate", "to": "kept", "label": "job.decision", "variant": "security"},
+    {"id": "e-retake", "from": "decide", "to": "photos", "label": "retake", "variant": "dashed", "role": "return"}
+  ],
+  "cards": [
+    {"dot": "cyan", "title": "Ending each step", "items": ["Photos end on done, a held capture press or a touchpad tap", "The description ends after about 4 seconds of quiet, or on that's it"]},
+    {"dot": "rose", "title": "Safety", "items": ["Go needs a spoken yes; stop keeps the draft", "No eBay token is set, so ready never means posted"]}
+  ]
+}
