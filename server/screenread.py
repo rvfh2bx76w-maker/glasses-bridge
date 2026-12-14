@@ -22,7 +22,8 @@ Needs numpy and Pillow (already in EVO-X1's Python 3.12) plus ffmpeg;
 Tesseract is optional. Use from the receiver (process()) or by hand:
   python screenread.py video.h265 --first 120 --count 60 --out out_folder
 """
-import argparse, json, re, shutil, subprocess, time
+import argparse, json, os, re, shutil, subprocess, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -169,12 +170,11 @@ def estimate(ref, img, tile=128, step=80):
     return np.array([[a, -b, tx], [b, a, ty]]), int(keep.sum())
 
 
-def stack(frames, scale=2, sigma=2.0):
-    """Align every frame onto the first and average on a `scale`x grid."""
+def _warp_chunk(frames, ref, scale, sigma):
+    """Line up each frame on ref and sum them on the `scale`x grid (one worker's share)."""
     h, w = frames[0].shape[:2]
-    ref = _gray_blur(frames[0], sigma)
-    acc = np.zeros((h * scale, w * scale, 3), np.float64)
-    used, lost = 0, 0
+    acc = np.zeros((h * scale, w * scale, 3), np.float32)
+    used = lost = 0
     for fr in frames:
         est = estimate(ref, _gray_blur(fr, sigma))
         if est is None:
@@ -188,8 +188,32 @@ def stack(frames, scale=2, sigma=2.0):
                                                coeffs, Image.BICUBIC)
         acc += np.asarray(warped, np.float32)
         used += 1
+    return acc, used, lost
+
+
+def workers():
+    """Threads for stacking. Pillow's warp and numpy's FFT let go of the GIL,
+    so frames line up in parallel; each worker keeps its own sum (~20 MB)."""
+    return max(1, min(8, (os.cpu_count() or 2) - 1))
+
+
+def stack(frames, scale=2, sigma=2.0, threads=None):
+    """Align every frame onto the first and average on a `scale`x grid."""
+    ref = _gray_blur(frames[0], sigma)
+    n = max(1, min(threads or workers(), len(frames)))
+    chunks = [frames[i::n] for i in range(n)]
+    if n == 1:
+        parts = [_warp_chunk(frames, ref, scale, sigma)]
+    else:
+        with ThreadPoolExecutor(n, thread_name_prefix="stack") as ex:
+            parts = list(ex.map(lambda c: _warp_chunk(c, ref, scale, sigma), chunks))
+    used = sum(p[1] for p in parts)
+    lost = sum(p[2] for p in parts)
     if used == 0:
         raise RuntimeError("could not line up any frames")
+    acc = parts[0][0]
+    for p in parts[1:]:
+        acc += p[0]
     out = Image.fromarray(np.clip(acc / used, 0, 255).astype(np.uint8))
     return out.filter(ImageFilter.UnsharpMask(radius=2, percent=90, threshold=1)), used, lost
 
@@ -242,24 +266,30 @@ def process(ff, src, out, first, count, tess=None, scale=2, single_too=True, vis
     if len(frames) < 2:
         raise RuntimeError(f"only {len(frames)} frame(s) to work with")
     img, used, lost = stack(frames, scale)
-    img.save(out / "stack.png")
-    ocr_prep(img).save(out / "stack_gray.png")
+    stack_s = round(time.time() - t0, 1)
+    t1 = time.time()
+    # Ask the vision model first and save the pictures while it reads.
+    pool = ThreadPoolExecutor(1, thread_name_prefix="vision") if vision else None
+    pending = pool.submit(vision_read, img) if pool else None
+    img.save(out / "stack.png", compress_level=1)
+    ocr_prep(img).save(out / "stack_gray.png", compress_level=1)
     files = ["stack.png", "stack_gray.png"]
     if single_too:  # one frame from the middle, upscaled the same way, to compare
         mid = frames[len(frames) // 2]
         Image.fromarray(mid).resize((mid.shape[1] * scale, mid.shape[0] * scale),
-                                    Image.LANCZOS).save(out / "single.png")
+                                    Image.LANCZOS).save(out / "single.png", compress_level=1)
         files.append("single.png")
     res = {"frames": len(frames), "aligned": used, "dropped": lost, "first": first,
-           "files": files, "stack_seconds": round(time.time() - t0, 1), "text": None, "ocr": None}
-    t1 = time.time()
-    if vision:
+           "files": files, "stack_seconds": stack_s, "text": None, "ocr": None}
+    if pending:
         try:
-            res["text"], res["ocr"] = vision_read(img)
+            res["text"], res["ocr"] = pending.result()
             (out / "text.txt").write_text(res["text"], encoding="utf-8")
             files.append("text.txt")
         except Exception as e:
             res["vision_error"] = str(e)
+        finally:
+            pool.shutdown(wait=False)
     if res["text"] is None and tess:  # last resort when no vision model answered
         try:
             res["text"] = ocr(tess, out / "stack_gray.png", out / "text")
