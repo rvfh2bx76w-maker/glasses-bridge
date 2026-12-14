@@ -28,7 +28,33 @@ JSON envelope: `{ "v": 1, "type": "...", "id": "<uuid>", "ts": <ms>, "payload": 
 `flags` bit 0 = keyframe. When the link falls behind, the phone drops frames
 until the next keyframe rather than queueing them.
 
-## Controls link (`/control`, conductor on port 8797)
+## One service, one port (0.4.0)
+
+Everything is on port 8796: `/glasses` (video), `/control` (controls), plus:
+
+| path | what |
+|---|---|
+| `/health` | `{ok, service, version}` for anyone; logged-in callers also get uptime, phone links, video, modules, phase, checks |
+| `/jobs.json?limit=50` | saved jobs, newest first (`id, module, title, status, started, updated, steps[], result`) |
+| `/jobs/<id>/<file>` | a job's photos and stacked screen pictures |
+| `/logs.txt` | the end of `data/bridge.log` |
+
+Status of a job: listening, capturing, describing, working, waiting, done, failed, stopped.
+Step kinds: heard, answer, photo, readback, asked, working, result, error, info.
+
+Extra messages on `/control`:
+
+| type | from | payload |
+|---|---|---|
+| welcome | server | reply to hello: server_version, modules [{id, title, ready}], features |
+| job | server | one job as in `/jobs.json`, sent on every change |
+| cmd `read-screen` | phone | Read screen hands-free: the server asks for video (`stream {on:true}`), says "Hold still.", reads and speaks the result |
+
+`screen.result` gains `spoken: true` when the server already said it in the glasses, so the
+app does not say it twice. A capture always answers within its length plus a second,
+even when the video stops.
+
+## Controls link (`/control`)
 
 A second WebSocket from the phone to `server/conductor.py`. Same envelope, same
 binary photo frame (kind 3). The phone is only ears, mouth and buttons; every

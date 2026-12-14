@@ -31,15 +31,29 @@ Patterns adapted from MIT-licensed projects:
 rodcone/flutter_meta_wearables_dat (stream setup, session start and Info.plist recipe)
 and ethanpaschkes/meta-glasses-voice-bridge (registration and photo flow).
 
-## Receiver on EVO-X1 (server/)
+## Bridge service on EVO-X1 (server/)
 
-`server/receiver.py` takes the phone's WebSocket at `/glasses`, saves each run to
+One service, `server/bridge.py`, on 127.0.0.1:8796 (published on the tailnet as
+`https://evo-x1.<tailnet>.ts.net:8796`). It carries the video link (`/glasses`),
+the controls link (`/control`), saved jobs (`/jobs.json`), `/health` and `/logs.txt`.
+Install or update with one command (safe to rerun):
+
+```
+& "C:\Users\<you>\Tools\glasses-bridge\server\install.ps1" -Ref v0.4.0
+```
+
+It registers the `GlassesBridge` task (boot or logon start, checked every 2 minutes,
+restarts after a crash), retires the old receiver and conductor tasks, and prints
+`/health`. Logs rotate in `data/bridge.log`; old sessions are pruned after
+`keep_days` (14) or past `max_data_gb` (20). Tests: `python -m pytest -q server/tests`
+(CI runs them on every push); `scripts/replay.py` replays recorded sessions.
+
+The media part, `server/receiver.py`, takes the phone's WebSocket at `/glasses`, saves each run to
 `data/sessions/<time>/` (video.h265, video.mp4 when ffmpeg is present, photos,
 events.jsonl) and shows a live status page at `/`. Standard library only.
 It listens on 127.0.0.1:8796; `tailscale serve` publishes it on the tailnet as
 `https://evo-x1.<tailnet>.ts.net:8796`, and only Tailscale logins listed in
-`server/config.json` get in. `server/install_evo.ps1` sets up the logon task and
-the serve rule. In the app, set Server to `wss://evo-x1.<tailnet>.ts.net:8796/glasses`.
+`server/config.json` get in. In the app, set Server to `wss://evo-x1.<tailnet>.ts.net:8796/glasses`.
 While the phone streams, ffmpeg decodes the video so the page at `/` shows it live;
 `/live.mjpg` is the bare live picture for a browser, VLC or OBS.
 
