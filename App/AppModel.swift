@@ -226,7 +226,15 @@ final class AppModel: ObservableObject {
 
     private func controlHello() -> [String: JSONValue] {
         ["app": "glasses-bridge-ios", "version": .string(AppModel.appVersion), "build": .string(AppModel.buildNumber),
-         "capabilities": .object(voice.capabilities), "features": ["jobs", "welcome", "say"]]
+         "capabilities": .object(capabilities()), "features": ["jobs", "welcome", "say"]]
+    }
+
+    /// What the phone can do, plus when this copy's signing runs out, so the
+    /// glasses can warn a day ahead.
+    private func capabilities() -> [String: JSONValue] {
+        var caps = voice.capabilities
+        if let end = SetupModel.signingExpires { caps["signing_expires"] = .number(end.timeIntervalSince1970) }
+        return caps
     }
 
     private func sendCapabilitiesSoon() {

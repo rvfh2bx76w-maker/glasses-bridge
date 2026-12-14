@@ -39,6 +39,25 @@ class FlowTests(unittest.TestCase):
         self.s.tick()
         return self.step()
 
+    def test_signing_warning_once_a_day_after_wake(self):
+        import time as _t
+        self.s.on_hello({"signing_expires": _t.time() + 20 * 3600})
+        self.step()
+        self.s.on_input("capture", "doublePress")
+        lines = says(self.step()[0])
+        self.assertTrue(lines[0].startswith("Ready"))
+        self.assertTrue(any("stops opening tomorrow" in x and "iloader" in x for x in lines))
+        self.s.on_input("back"); self.step()
+        self.s.on_input("capture", "doublePress")
+        self.assertFalse(any("stops opening" in x for x in says(self.step()[0])))
+
+    def test_no_signing_warning_with_days_left(self):
+        import time as _t
+        self.s.on_hello({"signing_expires": _t.time() + 5 * 86400})
+        self.step()
+        self.s.on_input("capture", "doublePress")
+        self.assertFalse(any("stops opening" in x for x in says(self.step()[0])))
+
     def to_readback(self, question=None, options=None):
         s = self.s
         s.on_input("capture", "doublePress"); self.step()

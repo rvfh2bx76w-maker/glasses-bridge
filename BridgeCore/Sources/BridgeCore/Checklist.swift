@@ -52,12 +52,18 @@ public struct SetupFacts: Equatable, Sendable {
     public var control: LinkStatus
     public var media: LinkStatus
     public var host: String
+    /// When this copy's signing runs out (free Apple ID: 7 days after the
+    /// import). nil when the app has no provisioning profile to read.
+    public var signingExpires: Date?
+    /// The time the facts were gathered, so the checklist stays pure.
+    public var now: Date
 
     public init(registration: Registration = .unknown, glasses: GlassesFacts = GlassesFacts(),
                 camera: PermissionState = .unknown, glassesMic: PermissionState = .unknown,
                 phoneSpeech: PermissionState = .unknown, notifications: PermissionState = .unknown,
                 server: ServerReach = .unknown, control: LinkStatus = .off, media: LinkStatus = .off,
-                host: String = ServerEndpoints.defaultHost) {
+                host: String = ServerEndpoints.defaultHost, signingExpires: Date? = nil,
+                now: Date = Date(timeIntervalSince1970: 0)) {
         self.registration = registration
         self.glasses = glasses
         self.camera = camera
@@ -68,6 +74,8 @@ public struct SetupFacts: Equatable, Sendable {
         self.control = control
         self.media = media
         self.host = host
+        self.signingExpires = signingExpires
+        self.now = now
     }
 }
 
@@ -96,7 +104,7 @@ public enum SetupAction: String, Equatable, Sendable {
 }
 
 public enum RowID: String, CaseIterable, Sendable {
-    case metaAI, glasses, camera, glassesMic, phoneSpeech, notifications, server, tailscale, control, media
+    case metaAI, glasses, camera, glassesMic, phoneSpeech, notifications, server, tailscale, control, media, signing
 }
 
 public struct ChecklistRow: Equatable, Sendable, Identifiable {
@@ -125,7 +133,7 @@ public struct ChecklistRow: Equatable, Sendable, Identifiable {
 public enum Checklist {
     public static func rows(_ f: SetupFacts) -> [ChecklistRow] {
         [metaAI(f), glasses(f), camera(f), glassesMic(f), phoneSpeech(f), notifications(f),
-         server(f), tailscale(f), link(f, id: .control), link(f, id: .media)]
+         server(f), tailscale(f), link(f, id: .control), link(f, id: .media), signing(f)]
     }
 
     /// Hands-free works: registered, glasses connected, server allowed, controls linked.
@@ -321,5 +329,34 @@ public enum Checklist {
             return ChecklistRow(id: id, title: t, status: .problem, detail: "Not connected.",
                                 action: .reconnect, actionTitle: "Connect")
         }
+    }
+
+    static func signing(_ f: SetupFacts) -> ChecklistRow {
+        let t = "App signing"
+        let renew = "Plug the iPhone into Helios, open iloader and import Glasses Bridge again. That gives it another 7 days."
+        guard let end = f.signingExpires else {
+            return ChecklistRow(id: .signing, title: t, status: .ok, detail: "This copy has no expiry date to check.")
+        }
+        let when = signingDate(end)
+        let left = end.timeIntervalSince(f.now)
+        if left <= 0 {
+            return ChecklistRow(id: .signing, title: t, status: .problem, detail: "The signing ran out \(when).",
+                                fix: renew)
+        }
+        // Same 36-hour line the glasses use for their spoken warning.
+        if left < 36 * 3_600 {
+            let day = left < 12 * 3_600 ? "today" : "tomorrow"
+            return ChecklistRow(id: .signing, title: t, status: .warning,
+                                detail: "The app stops opening \(day), \(when).", fix: renew)
+        }
+        return ChecklistRow(id: .signing, title: t, status: .ok,
+                            detail: "Signed until \(when). You'll get a reminder the day before.")
+    }
+
+    static func signingDate(_ d: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "EEEE MMM d 'at' h:mm a"
+        return fmt.string(from: d)
     }
 }

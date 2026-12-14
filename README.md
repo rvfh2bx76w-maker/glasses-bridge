@@ -14,9 +14,12 @@ macOS minutes low. The tag build also attaches the `.ipa` to a release.
 
 ## Install
 
-Sideloadly on Helios signs the `.ipa` with a free Apple ID and re-signs it
-every 7 days with its auto-refresh. Video uses the Bluetooth Classic path, so
-no paid Apple entitlements are needed.
+iloader on Helios signs the `.ipa` with a free Apple ID over USB. A free
+Apple ID signs for 7 days and iloader does not renew it by itself, so the app
+watches its own expiry: the Setup tab shows the date, a notification comes the
+day before, and the glasses say so after a wake once it is under 36 hours.
+To renew, plug the iPhone into Helios and import the `.ipa` again. Video uses
+the Bluetooth Classic path, so no paid Apple entitlements are needed.
 
 Before the first run:
 

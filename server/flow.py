@@ -122,6 +122,24 @@ class Session:
             self._speak_readback()
             self.listen(LISTEN_CMD)
 
+    def _signing_warning(self, wall=None):
+        """Once a day, when the app's 7-day signing has under 36 hours left, say so
+        after the wake prompt, so the app doesn't just stop opening one morning."""
+        end = self.capabilities.get("signing_expires")
+        if not isinstance(end, (int, float)):
+            return
+        now = wall if wall is not None else time.time()
+        left = end - now
+        day = int(now // 86400)
+        if left > 36 * 3600 or getattr(self, "_signing_warned", None) == day:
+            return
+        self._signing_warned = day
+        if left <= 0:
+            return
+        when = "today" if left < 12 * 3600 else "tomorrow"
+        self.say(f"Heads up: Glasses Bridge stops opening {when}. "
+                 "Plug the iPhone into Helios and import it again in iloader.")
+
     def on_input(self, kind: str, press: str = "", direction: str = ""):
         """Glasses buttons and touchpad (DAT Inputs), mapped onto the same verbs as speech."""
         verb = None
@@ -288,6 +306,7 @@ class Session:
             self.chime("wake")
             names = self._choices()
             self.say(f"Ready. Say {names}." if "choose" not in self.help_given else "Ready.")
+            self._signing_warning()
             self.help_given.add("choose")
             self.listen(LISTEN_CMD)
             self.timer(self.s.choose_timeout, "choose")
