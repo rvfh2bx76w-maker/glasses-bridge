@@ -1,6 +1,7 @@
 """Plays the phone against a running conductor, to check each step end to end.
 
-Run on EVO-X1 (the conductor listens on 127.0.0.1):
+Run on EVO-X1 (the conductor listens on 127.0.0.1). The conductor only believes the login
+from tailscale serve, so run this against a test copy started with GB_TS_HEADER_TRUST=any:
   python scripts\\conductor_sim.py --photos <folder of 3+ JPEGs> --say "Sony WH-1000XM4 headphones, used, works, black, with case"
 
 Steps, each by a glasses button or by voice, the same way the phone sends them:

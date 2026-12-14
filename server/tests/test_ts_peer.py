@@ -96,3 +96,15 @@ def test_running_bridge_refuses_a_forged_login_in_verify_mode(tmp_path):
     finally:
         s.stop()
         stub.stop()
+
+
+def test_ipv6_four_tuples_are_read(verify, monkeypatch):
+    monkeypatch.setitem(ts_peer._own_cache, "addrs", frozenset({"127.0.0.1", "::1", "100.94.110.38"}))
+    w = W(peer=("::1", 50001, 0, 0), sock=("::1", 8796, 0, 0))
+    assert ts_peer.stream_login(w, h()) == LOGIN
+    w = W(peer=("::1", 50003, 0, 0), sock=("::1", 8796, 0, 0))
+    assert ts_peer.stream_login(w, h()) == ""
+
+
+def test_proxy_without_forwarded_for_is_still_believed(verify):
+    assert ts_peer.stream_login(W(), h(xff=None)) == LOGIN
