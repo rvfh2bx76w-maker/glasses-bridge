@@ -131,27 +131,66 @@ def _phase_shift(a, b, win, cutoff=0.1):
     return dy, dx, float(c[py, px])
 
 
-def estimate(ref, img, tile=128, step=80):
+class RefTiles:
+    """The reference frame cut into tiles once, with their spectra, so each
+    new frame only needs its own FFTs (all tiles in one numpy call)."""
+
+    def __init__(self, ref, tile=128, step=80, cutoff=0.1):
+        h, w = ref.shape
+        self.tile = tile
+        self.win = np.outer(np.hanning(tile), np.hanning(tile)).astype(np.float32)
+        cs = [(int(cy - tile / 2), int(cx - tile / 2), cx, cy)
+              for cy in np.arange(tile / 2 + 8, h - tile / 2 - 7, step)
+              for cx in np.arange(tile / 2 + 8, w - tile / 2 - 7, step)]
+        cs = [c for c in cs if ref[c[0]:c[0] + tile, c[1]:c[1] + tile].std() >= 4]  # flat: nothing to lock onto
+        self.corners = np.array([(c[0], c[1]) for c in cs], int).reshape(-1, 2)
+        self.centers = np.array([(c[2], c[3]) for c in cs], float).reshape(-1, 2)
+        self.lp = _lowpass((tile, tile), cutoff)
+        if len(cs):
+            self.A = np.conj(np.fft.rfft2(self._cut(ref)))
+
+    def _cut(self, img):
+        t = self.tile
+        a = np.stack([img[y:y + t, x:x + t] for y, x in self.corners]).astype(np.float32)
+        a -= a.mean(axis=(1, 2), keepdims=True)
+        return a * self.win
+
+    def shifts(self, img):
+        """Per tile (dx, dy) such that img(p) ~ ref(p - shift), and peak strength."""
+        R = np.fft.rfft2(self._cut(img)) * self.A
+        R /= np.abs(R) + 1e-6
+        R *= self.lp
+        c = np.fft.irfft2(R, s=(self.tile, self.tile))
+        n, h, w = c.shape
+        flat = c.reshape(n, -1).argmax(axis=1)
+        py, px = np.divmod(flat, w)
+        i = np.arange(n)
+        c0 = c[i, py, px]
+
+        def sub(m1, p1):
+            d = m1 - 2 * c0 + p1
+            return np.where(np.abs(d) < 1e-9, 0.0, 0.5 * (m1 - p1) / np.where(d == 0, 1, d))
+        dy = py + sub(c[i, (py - 1) % h, px], c[i, (py + 1) % h, px])
+        dx = px + sub(c[i, py, (px - 1) % w], c[i, py, (px + 1) % w])
+        dy = np.where(dy > h / 2, dy - h, dy)
+        dx = np.where(dx > w / 2, dx - w, dx)
+        return np.c_[dx, dy], c0
+
+
+def estimate(ref, img, tile=128, step=80, tiles=None):
     """Similarity transform mapping ref coords -> img coords, as a 2x3 matrix.
 
     [x', y'] = M @ [x, y, 1]. Returns (M, tiles used) or None.
+    `tiles` is a RefTiles for ref, made once per stack.
     """
-    h, w = ref.shape
-    win = np.outer(np.hanning(tile), np.hanning(tile)).astype(np.float32)
-    pts, shifts, wts = [], [], []
-    for cy in np.arange(tile / 2 + 8, h - tile / 2 - 7, step):
-        for cx in np.arange(tile / 2 + 8, w - tile / 2 - 7, step):
-            y0, x0 = int(cy - tile / 2), int(cx - tile / 2)
-            a = ref[y0:y0 + tile, x0:x0 + tile]
-            if a.std() < 4:  # flat area: nothing to lock onto
-                continue
-            dy, dx, peak = _phase_shift(a, img[y0:y0 + tile, x0:x0 + tile], win)
-            if peak < 0.002:
-                continue
-            pts.append((cx, cy)); shifts.append((dx, dy)); wts.append(peak)
-    if len(pts) < 3:
+    rt = tiles or RefTiles(ref, tile, step)
+    if len(rt.centers) < 3:
         return None
-    P, S, Wt = np.array(pts), np.array(shifts), np.array(wts)
+    S, peaks = rt.shifts(img)
+    good = peaks >= 0.002
+    if good.sum() < 3:
+        return None
+    P, S, Wt = rt.centers[good], S[good], peaks[good]
     D = P + S
     keep = np.ones(len(P), bool)
     for _ in range(4):  # fit x' = a x - b y + tx, y' = b x + a y + ty; drop outliers
@@ -170,13 +209,13 @@ def estimate(ref, img, tile=128, step=80):
     return np.array([[a, -b, tx], [b, a, ty]]), int(keep.sum())
 
 
-def _warp_chunk(frames, ref, scale, sigma):
+def _warp_chunk(frames, ref, scale, sigma, tiles=None):
     """Line up each frame on ref and sum them on the `scale`x grid (one worker's share)."""
     h, w = frames[0].shape[:2]
     acc = np.zeros((h * scale, w * scale, 3), np.float32)
     used = lost = 0
     for fr in frames:
-        est = estimate(ref, _gray_blur(fr, sigma))
+        est = estimate(ref, _gray_blur(fr, sigma), tiles=tiles)
         if est is None:
             lost += 1
             continue
@@ -194,19 +233,20 @@ def _warp_chunk(frames, ref, scale, sigma):
 def workers():
     """Threads for stacking. Pillow's warp and numpy's FFT let go of the GIL,
     so frames line up in parallel; each worker keeps its own sum (~20 MB)."""
-    return max(1, min(8, (os.cpu_count() or 2) - 1))
+    return max(1, min(12, (os.cpu_count() or 2) - 2))
 
 
 def stack(frames, scale=2, sigma=2.0, threads=None):
     """Align every frame onto the first and average on a `scale`x grid."""
     ref = _gray_blur(frames[0], sigma)
+    tiles = RefTiles(ref)
     n = max(1, min(threads or workers(), len(frames)))
     chunks = [frames[i::n] for i in range(n)]
     if n == 1:
-        parts = [_warp_chunk(frames, ref, scale, sigma)]
+        parts = [_warp_chunk(frames, ref, scale, sigma, tiles)]
     else:
         with ThreadPoolExecutor(n, thread_name_prefix="stack") as ex:
-            parts = list(ex.map(lambda c: _warp_chunk(c, ref, scale, sigma), chunks))
+            parts = list(ex.map(lambda c: _warp_chunk(c, ref, scale, sigma, tiles), chunks))
     used = sum(p[1] for p in parts)
     lost = sum(p[2] for p in parts)
     if used == 0:
