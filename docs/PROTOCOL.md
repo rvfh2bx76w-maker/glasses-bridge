@@ -25,3 +25,28 @@ JSON envelope: `{ "v": 1, "type": "...", "id": "<uuid>", "ts": <ms>, "payload": 
 
 `flags` bit 0 = keyframe. When the link falls behind, the phone drops frames
 until the next keyframe rather than queueing them.
+
+## Controls link (`/control`, conductor on port 8797)
+
+A second WebSocket from the phone to `server/conductor.py`. Same envelope, same
+binary photo frame (kind 3). The phone is only ears, mouth and buttons; every
+decision is made by `server/flow.py`. Commands and the cheat sheet: docs/CONTROLS.md.
+
+| type | from | payload |
+|---|---|---|
+| hello | phone | app, version, capabilities { inputs, speech: glasses\|phone\|none, voice_invocation, tts }. Sent again on the same link = capabilities update |
+| input | phone | kind: capture\|select\|back\|nav\|button, press: shortPress\|hold\|doublePress, direction |
+| speech | phone | text, final, seq (one number per utterance), source |
+| cmd | phone | name: wake, module (arg = module id), photo, done, cancel, undo, go, yes, no, stop, repeat, status, help, later |
+| ping / pong | either | keep-alive |
+| say | conductor | text, interrupt |
+| chime | conductor | name: wake, start, listen, shutter, done, ok, attention, error, end, sleep |
+| listen | conductor | mode: off\|command\|dictation, endpoint_ms |
+| capture | conductor | action: photo |
+| stream | conductor | on |
+| state | conductor | phase, module, module_title, photos, min_photos, max_photos, transcript, job_id, question, options, status, speech, hint, parked |
+| notify | conductor | title, body, only_if_background |
+
+The conductor calls modules over HTTP with the hub contract (`job.submit` ->
+`job.readback`, `job.decision` -> `job.status`/`job.readback`). Module endpoints are
+in `server/modules.json`; models for free-form speech are in `server/models.json`.

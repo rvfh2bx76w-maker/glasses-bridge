@@ -2,12 +2,74 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var glasses: GlassesModel
+    @EnvironmentObject var voice: VoiceController
     @AppStorage("serverURL") private var serverURL = ""
+    @AppStorage("controlURL") private var controlURL = "wss://evo-x1.taild0def2.ts.net:8797/control"
     @State private var token = Keychain.read("deviceToken") ?? ""
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("Controls") {
+                    row("Link", voice.link)
+                    row("Step", voice.moduleTitle.map { "\(voice.phase) · \($0)" } ?? voice.phase)
+                    if voice.phase == "capture" || voice.photos > 0 {
+                        row("Photos", "\(voice.photos) (needs \(voice.minPhotos)–\(voice.maxPhotos))")
+                    }
+                    if !voice.transcript.isEmpty {
+                        Text(voice.transcript).font(.footnote)
+                    }
+                    if let q = voice.question {
+                        Text(q).font(.footnote).bold()
+                        ForEach(Array(voice.options.enumerated()), id: \.offset) { i, o in
+                            Text("\(i + 1). \(o)").font(.footnote)
+                        }
+                    }
+                    if !voice.lastSaid.isEmpty {
+                        Text("Said: \(voice.lastSaid)").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if !voice.heard.isEmpty {
+                        Text("Heard: \(voice.heard)").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if !voice.hint.isEmpty {
+                        Text(voice.hint).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("Wake") { voice.command("wake") }
+                        Spacer()
+                        Button("List it") { voice.command("module", arg: "list-it") }
+                        Spacer()
+                        Button("Done") { voice.command("done") }
+                    }
+                    .buttonStyle(.bordered)
+                    HStack {
+                        Button("Repeat") { voice.command("repeat") }
+                        Spacer()
+                        Button("Status") { voice.command("status") }
+                        Spacer()
+                        Button("Cancel", role: .destructive) { voice.command("cancel") }
+                    }
+                    .buttonStyle(.bordered)
+                    row("Glasses buttons", voice.buttons)
+                    row("Listening with", voice.ears)
+                    row("Hey Meta launch", voice.heyMeta)
+                    TextField("wss://evo-x1…:8797/control", text: $controlURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .font(.footnote)
+                    if voice.link == "connected" {
+                        Button("Disconnect controls") { voice.disconnect() }
+                        Button("Retry glasses buttons and speech") { Task { await voice.armGlasses() } }
+                    } else {
+                        Button("Connect controls") { voice.connect(url: controlURL, token: token) }
+                            .disabled(URL(string: controlURL)?.scheme?.hasPrefix("ws") != true)
+                    }
+                    if let p = voice.problem {
+                        Text(p).font(.footnote).foregroundStyle(.orange)
+                    }
+                }
+
                 Section("Glasses") {
                     row("Registration", glasses.registration)
                     row("Glasses seen", "\(glasses.deviceCount)")

@@ -1,0 +1,616 @@
+"""The glasses conversation, as a plain state machine (no sockets, no threads).
+
+    idle -> choose -> capture -> describe -> sending -> working -> readback -> confirm_go -> idle
+                         (any phase: cancel / repeat / status / help)
+
+Inputs  : on_input(kind, press), on_speech(text, final, seq), on_cmd(name, arg), on_photo(jpeg), tick(now),
+          on_job_result(kind, ok, reply)
+Outputs : self.out    messages for the phone  (say, chime, listen, capture, stream, state, notify)
+          self.calls  work for the conductor  (("submit", module, payload) or ("decision", module, payload))
+
+The conductor owns I/O: it sends self.out, runs self.calls off the event loop and feeds results back.
+Nothing here posts, pays or messages anyone: a "go" is only passed on after a spoken yes.
+"""
+import time
+import intents
+
+LISTEN_OFF, LISTEN_CMD, LISTEN_DICTATE = "off", "command", "dictation"
+
+
+class Settings:
+    choose_timeout = 20.0        # wake with no module picked -> sleep
+    capture_nudge = 45.0         # no photo for this long -> one reminder
+    capture_pause = 180.0        # then park the job (photos kept)
+    describe_silence = 4.0       # quiet after talking -> description is finished
+    describe_nudge = 20.0        # nothing said at all -> reminder
+    send_grace = 3.0             # "Sending." window where "wait" or "cancel" still work
+    heartbeat_first = 15.0
+    heartbeat_every = 30.0
+    readback_park = 90.0         # no answer -> keep the draft, notify the iPhone
+    confirm_timeout = 15.0
+
+
+class Session:
+    def __init__(self, modules: dict, settings: Settings = None, clock=time.monotonic):
+        self.modules = modules
+        self.s = settings or Settings()
+        self.clock = clock
+        self.out, self.calls = [], []
+        self.capabilities = {}
+        self.help_given = set()
+        self._reset()
+        self.parked = None          # an open job he can come back to: dict(module, job_id, readback)
+
+    # ------------------------------------------------------------------ helpers
+    def _reset(self):
+        self.phase, self.module = "idle", None
+        self.photos, self.text_parts, self.partial = [], [], ""
+        self.job_id, self.readback, self.last_said = None, None, ""
+        self.deadline, self.deadline_kind = None, None
+        self.last_speech_at, self.work_started, self.beats = None, None, 0
+        self.consumed_seq = None
+        self.pending_edit = None
+
+    def mod(self):
+        return self.modules.get(self.module or "", {})
+
+    def emit(self, type_, **payload):
+        self.out.append({"type": type_, "payload": payload})
+
+    def say(self, text, interrupt=True, remember=True):
+        if remember:
+            self.last_said = text
+        self.emit("say", text=text, interrupt=interrupt)
+
+    def chime(self, name):
+        self.emit("chime", name=name)
+
+    def listen(self, mode, **kw):
+        self.emit("listen", mode=mode, **kw)
+
+    def timer(self, seconds, kind):
+        self.deadline, self.deadline_kind = self.clock() + seconds, kind
+
+    def state(self, hint=""):
+        rb = self.readback or {}
+        m = self.mod()
+        self.emit("state", phase=self.phase, module=self.module, module_title=m.get("title"),
+                  photos=len(self.photos), min_photos=m.get("photos", {}).get("min", 0),
+                  max_photos=m.get("photos", {}).get("max", 0),
+                  transcript=" ".join(self.text_parts + ([self.partial] if self.partial else [])).strip(),
+                  job_id=self.job_id, question=rb.get("question"), options=rb.get("options") or [],
+                  status=rb.get("status"), speech=rb.get("speech"), hint=hint,
+                  parked=bool(self.parked))
+
+    def flush(self):
+        out, calls = self.out, self.calls
+        self.out, self.calls = [], []
+        return out, calls
+
+    # ------------------------------------------------------------------ entry points
+    def on_hello(self, capabilities: dict):
+        self.capabilities = capabilities or {}
+        self.state()
+        if self.phase == "readback" and self.readback:
+            # The phone dropped while the module worked: give the result now.
+            self.chime("attention")
+            self._speak_readback()
+            self.listen(LISTEN_CMD)
+
+    def on_input(self, kind: str, press: str = "", direction: str = ""):
+        """Glasses buttons and touchpad (DAT Inputs), mapped onto the same verbs as speech."""
+        verb = None
+        if kind == "capture":
+            if press == "doublePress":
+                verb = "wake" if self.phase == "idle" else "done"
+            elif press == "hold":
+                verb = "done"
+            elif press == "shortPress":
+                verb = {"capture": "photo", "describe": "done", "readback": "repeat",
+                        "confirm_go": "yes", "choose": "default_module", "idle": "wake"}.get(self.phase)
+        elif kind == "select":
+            verb = {"idle": "wake", "choose": "default_module", "capture": "done", "describe": "done",
+                    "readback": "repeat", "confirm_go": "yes", "working": "status"}.get(self.phase, "done")
+        elif kind == "back":
+            verb = "no" if self.phase == "confirm_go" else "cancel"
+        elif kind == "nav":
+            verb = "repeat" if self.phase in ("readback", "confirm_go") else ("undo" if self.phase == "capture" else None)
+        elif kind == "button":
+            verb = "wake" if self.phase == "idle" else "status"
+        if verb:
+            self._verb(verb, source="input")
+
+    def on_cmd(self, name: str, arg=None):
+        """On-screen buttons, Siri/Action Button shortcuts and 'Hey Meta, start Glasses Bridge'."""
+        if name == "module" and arg in self.modules:
+            self._start_module(arg)
+        else:
+            self._verb(name, source="cmd")
+
+    def on_speech(self, text: str, final: bool, seq=None):
+        text = (text or "").strip()
+        if not text:
+            return
+        if seq is not None and seq == self.consumed_seq:
+            return                       # already acted on this utterance's partial
+        if self.phase == "describe":
+            self._describe_speech(text, final)
+            return
+        if not final:
+            # Act early only on one-word verbs where waiting would feel slow.
+            if self.phase == "capture" and intents.command(text, {"photo", "done"}):
+                self.consumed_seq = seq
+                self._verb(intents.command(text), source="voice")
+            return
+        self._final_speech(text)
+
+    def on_photo(self, jpeg: bytes):
+        if self.phase not in ("capture", "choose"):
+            return False                  # a photo outside a job belongs to the receiver only
+        if self.phase == "choose":
+            self._start_module(self._default_module(), quiet=True)
+        maxp = self.mod().get("photos", {}).get("max", 8)
+        if len(self.photos) >= maxp:
+            return False
+        self.photos.append(jpeg)
+        self.chime("shutter")
+        n = len(self.photos)
+        if n >= maxp:
+            self.say(f"{n}. That's the most I take. Now tell me about it, then say done.")
+            self._to_describe(announce=False)
+        else:
+            self.say(str(n), interrupt=False, remember=False)
+            self.timer(self.s.capture_nudge, "capture_nudge")
+            self.state()
+        return True
+
+    def on_job_result(self, kind: str, ok: bool, reply: dict):
+        p = (reply or {}).get("payload", {}) if ok else {}
+        rtype = (reply or {}).get("type") if ok else None
+        if not ok:
+            self.phase = "failed"
+            self.chime("error")
+            reason = (reply or {}).get("error", "no answer")
+            self.say(f"{self.mod().get('title', 'The module')} did not answer: {reason}. "
+                     f"Your photos are kept. Say retry, or cancel.")
+            self.listen(LISTEN_CMD)
+            self.state()
+            return
+        if p.get("job_id"):
+            self.job_id = p["job_id"]
+        if rtype == "job.readback":
+            self.readback = p
+            self.phase = "readback"
+            self.chime("attention")
+            self._speak_readback()
+            self.listen(LISTEN_CMD)
+            self.timer(self.s.readback_park, "readback_park")
+            self.emit("notify", title=self.mod().get("title", "Glasses"), body=p.get("speech", "")[:200],
+                      only_if_background=True)
+            self.state()
+            return
+        # job.status
+        status, detail = p.get("status"), p.get("detail") or ""
+        if status == "failed":
+            self.chime("error")
+            self.say(f"That didn't work: {detail}. Say retry, or cancel.")
+            self.phase = "failed"
+            self.listen(LISTEN_CMD)
+        elif kind == "decision" and self.pending_edit == "stop":
+            self.chime("end")
+            self.say("Stopped. Nothing was posted.")
+            self._finish(f"{self.mod().get('title')}: stopped. Nothing was posted.")
+            return
+        elif status in ("ready", "posted", "printing", "queued", "done"):
+            self.chime("done")
+            msg = detail or f"Status is {status}."
+            self.say(msg)
+            self._finish(f"{self.mod().get('title')}: {msg}")
+            return
+        else:
+            # e.g. "Not marked ready: there's still an open question."
+            self.say(detail or f"Status is {status}.")
+            if self.readback:
+                self.phase = "readback"
+                self.listen(LISTEN_CMD)
+                self.timer(self.s.readback_park, "readback_park")
+        self.state()
+
+    def tick(self):
+        if self.deadline is None or self.clock() < self.deadline:
+            return
+        kind = self.deadline_kind
+        self.deadline = self.deadline_kind = None
+        if kind == "choose":
+            self.say("Going back to sleep.", remember=False)
+            self.chime("sleep")
+            self._sleep()
+        elif kind == "capture_nudge":
+            self.say("Say photo, or press the capture button. Say done when you have them all.")
+            self.timer(self.s.capture_pause - self.s.capture_nudge, "capture_pause")
+        elif kind == "capture_pause":
+            self._park("Pausing. Your photos are kept. Double-press the capture button to pick up again.")
+        elif kind == "describe_silence":
+            self._end_describe()
+        elif kind == "describe_nudge":
+            self.say("Tell me about it: what it is, condition, anything missing. Say done when finished.")
+        elif kind == "send":
+            self._submit()
+        elif kind == "heartbeat":
+            self.beats += 1
+            secs = int(self.clock() - (self.work_started or self.clock()))
+            self.say(f"Still working on it, {secs} seconds so far.", interrupt=False, remember=False)
+            self.timer(self.s.heartbeat_every, "heartbeat")
+        elif kind == "readback_park":
+            self._park("I'll keep this draft. It's on your phone. Double-press when you want to finish it.",
+                       notify=True)
+        elif kind == "confirm":
+            self.phase = "readback"
+            self.say("Not confirmed, so nothing changed.")
+            self.listen(LISTEN_CMD)
+            self.timer(self.s.readback_park, "readback_park")
+            self.state()
+
+    # ------------------------------------------------------------------ verbs
+    def _verb(self, verb, source="voice"):
+        ph = self.phase
+        if verb == "wake":
+            if ph != "idle":
+                return self._status()
+            if self.parked:
+                return self._resume_parked()
+            self.phase = "choose"
+            self.chime("wake")
+            names = " or ".join(m.get("say", mid) for mid, m in self.modules.items() if m.get("enabled", True))
+            self.say(f"Ready. Say {names}." if "choose" not in self.help_given else "Ready.")
+            self.help_given.add("choose")
+            self.listen(LISTEN_CMD)
+            self.timer(self.s.choose_timeout, "choose")
+            return self.state()
+        if verb == "default_module":
+            return self._start_module(self._default_module())
+        if verb == "cancel":
+            return self._cancel()
+        if verb == "repeat":
+            if ph == "readback" and self.readback:
+                return self._speak_readback()
+            return self.say(self.last_said or "Nothing to repeat.", remember=False)
+        if verb == "status":
+            return self._status()
+        if verb == "help":
+            return self._help()
+        if ph == "idle":
+            if verb in ("go", "stop", "later") and self.parked:
+                self._resume_parked(quiet=True)
+                return self._verb(verb, source)
+            return
+        if ph == "choose" and verb in ("photo", "done"):
+            self._start_module(self._default_module(), quiet=(verb == "photo"))
+            if verb == "photo":
+                return self._verb("photo", source)
+            return
+        if ph == "capture":
+            if verb == "photo":
+                self.emit("capture", action="photo")
+                self.timer(self.s.capture_nudge, "capture_nudge")
+                return
+            if verb == "undo":
+                if self.photos:
+                    self.photos.pop()
+                    self.say(f"Removed. {len(self.photos)} left.")
+                else:
+                    self.say("No photos yet.")
+                return self.state()
+            if verb == "restart":
+                self.photos = []
+                self.say("Cleared. Take your first photo.")
+                return self.state()
+            if verb == "done":
+                need = self.mod().get("photos", {}).get("min", 0)
+                if len(self.photos) < need:
+                    return self.say(f"I have {len(self.photos)}. {self.mod().get('title')} needs at least {need}. "
+                                    f"Take {need - len(self.photos)} more.")
+                return self._to_describe()
+            return
+        if ph == "describe":
+            if verb in ("done",):
+                return self._end_describe()
+            if verb == "undo":
+                if self.text_parts:
+                    self.text_parts.pop()
+                self.say("Removed the last part.")
+                return self.state()
+            if verb == "restart":
+                self.text_parts, self.partial = [], ""
+                self.say("Cleared. Go ahead.")
+                return self.state()
+            return
+        if ph == "sending":
+            if verb in ("more", "no", "undo"):
+                self.phase = "describe"
+                self.say("Go ahead, I'm listening.")
+                self.listen(LISTEN_DICTATE, endpoint_ms=int(self.s.describe_silence * 1000))
+                self.timer(self.s.describe_nudge, "describe_nudge")
+                return self.state()
+            return
+        if ph == "failed" and verb == "retry":
+            return self._submit()
+        if ph == "readback":
+            if verb == "go":
+                rb = self.readback or {}
+                if rb.get("question"):
+                    return self.say(f"First, {rb['question']}")
+                self.phase = "confirm_go"
+                self.say(self.mod().get("go_confirm", "Are you sure? Say yes to confirm."))
+                self.timer(self.s.confirm_timeout, "confirm")
+                return self.state()
+            if verb == "stop":
+                return self._decision("stop")
+            if verb == "later":
+                return self._park("Saved for later. It's on your phone.", notify=True)
+            return
+        if ph == "confirm_go":
+            if verb == "yes":
+                return self._decision("go")
+            if verb in ("no", "stop"):
+                self.phase = "readback"
+                self.say("Okay, not yet. Say go when ready, edit something, or stop.")
+                self.timer(self.s.readback_park, "readback_park")
+                return self.state()
+        if ph == "working" and verb == "done":
+            return self._status()
+
+    def _final_speech(self, text):
+        ph = self.phase
+        cmd = intents.command(text)
+        if ph == "idle":
+            mid = intents.module_for(text, self.modules)
+            if mid:
+                return self._start_module(mid)
+            if cmd:
+                return self._verb(cmd)
+            return
+        if ph == "choose":
+            mid = intents.module_for(text, self.modules)
+            if mid:
+                return self._start_module(mid)
+            if cmd:
+                return self._verb(cmd)
+            return self.say("Say " + " or ".join(m.get("say", k) for k, m in self.modules.items()) + ".")
+        if ph in ("readback", "confirm_go"):
+            if ph == "confirm_go" and cmd not in ("yes", "no", "stop", "cancel", "repeat", "status", "help"):
+                # anything else while confirming means "not yet"; handle it as a readback utterance
+                self.phase = "readback"
+            rb = self.readback or {}
+            if cmd and cmd != "more":
+                return self._verb(cmd)
+            ed = intents.edit(text)
+            if ed:
+                return self._decision("edit", ed)
+            opt = intents.pick_option(text, rb.get("options") or [])
+            if opt:
+                return self._decision("edit", {"answer": opt})
+            if rb.get("question"):
+                return self._decision("edit", {"answer": text})
+            # Not a command, not an edit, no open question: ask the router (conductor resolves it).
+            self.calls.append(("classify", self.module, {"text": text,
+                                                          "allowed": ["go", "stop", "later", "repeat", "edit"]}))
+            return
+        if cmd:
+            self._verb(cmd)
+
+    def on_classified(self, result: dict):
+        """Router answer for a free-form utterance in readback."""
+        verb = (result or {}).get("intent")
+        if verb == "edit" and isinstance(result.get("edits"), dict) and result["edits"]:
+            return self._decision("edit", result["edits"])
+        if verb in ("go", "stop", "later", "repeat"):
+            return self._verb(verb)
+        self.say("Sorry, I didn't catch that. Say go, stop, change the price, or later.")
+
+    def _describe_speech(self, text, final):
+        if final:
+            body, ended = intents.split_trailer(text)
+            cmd = intents.command(text)
+            if cmd in ("cancel", "undo", "restart", "repeat", "status", "help"):
+                self.partial = ""
+                return self._verb(cmd)
+            if body:
+                self.text_parts.append(body)
+            self.partial = ""
+            if ended:
+                return self._end_describe()
+        else:
+            self.partial = text
+        self.last_speech_at = self.clock()
+        self.timer(self.s.describe_silence, "describe_silence")
+        self.state()
+
+    # ------------------------------------------------------------------ phases
+    def _default_module(self):
+        return next((k for k, m in self.modules.items() if m.get("default")), next(iter(self.modules)))
+
+    def _start_module(self, mid, quiet=False):
+        m = self.modules.get(mid)
+        if not m:
+            return
+        if not m.get("endpoint"):
+            self.say(f"{m.get('title', mid)} isn't connected yet.")
+            return
+        keep_photos = self.photos if self.phase == "choose" else []
+        self._reset()
+        self.photos = keep_photos
+        self.module, self.phase = mid, "capture"
+        self.emit("stream", on=True)
+        self.chime("start")
+        if not quiet:
+            first = mid not in self.help_given
+            self.help_given.add(mid)
+            p = m.get("photos", {})
+            if first:
+                self.say(f"{m.get('title')}. Take {p.get('min', 1)} to {p.get('max', 8)} photos: say photo, "
+                         f"or press the capture button. Say done when you have them all.")
+            else:
+                self.say(f"{m.get('title')}. Photos.")
+        self.listen(LISTEN_CMD)
+        self.timer(self.s.capture_nudge, "capture_nudge")
+        self.state()
+
+    def _to_describe(self, announce=True):
+        self.phase = "describe"
+        self.emit("stream", on=False)
+        self.chime("listen")
+        if announce:
+            first = "describe" not in self.help_given
+            self.help_given.add("describe")
+            n = len(self.photos)
+            self.say(f"Got {n} photos. Now tell me about it. Say done when finished." if first
+                     else f"Got {n}. Tell me about it.")
+        self.listen(LISTEN_DICTATE, endpoint_ms=int(self.s.describe_silence * 1000))
+        self.timer(self.s.describe_nudge, "describe_nudge")
+        self.state()
+
+    def _end_describe(self):
+        text = " ".join(self.text_parts + ([self.partial] if self.partial else [])).strip()
+        if not text and self.mod().get("needs_transcript"):
+            self.say("I didn't hear a description. Tell me about it, then say done.")
+            self.timer(self.s.describe_nudge, "describe_nudge")
+            return
+        self.text_parts, self.partial = ([text] if text else []), ""
+        self.phase = "sending"
+        self.chime("ok")
+        self.say("Got it. Sending.")
+        self.listen(LISTEN_CMD)
+        self.timer(self.s.send_grace, "send")
+        self.state()
+
+    def _submit(self):
+        m = self.mod()
+        payload = {"photos": list(self.photos), "transcript": " ".join(self.text_parts).strip()}
+        self.calls.append(("submit", self.module, payload))
+        self.phase = "working"
+        self.work_started, self.beats = self.clock(), 0
+        self.listen(LISTEN_OFF)
+        self.timer(self.s.heartbeat_first, "heartbeat")
+        self.say(m.get("working_say", "Working on it. I'll tell you when it's ready."), interrupt=False)
+        self.state()
+
+    def _decision(self, decision, edits=None):
+        payload = {"job_id": self.job_id, "decision": decision, "via": "voice"}
+        if edits:
+            payload["edits"] = edits
+        self.pending_edit = decision
+        self.calls.append(("decision", self.module, payload))
+        self.phase = "working"
+        self.work_started, self.beats = self.clock(), 0
+        self.timer(self.s.heartbeat_first, "heartbeat")
+        if decision == "edit":
+            what = ", ".join(f"{k} {v}" for k, v in edits.items()) if edits else "that"
+            self.say(f"Updating: {what}.", interrupt=False)
+        elif decision == "go":
+            self.say("Confirmed.", interrupt=False)
+        self.state()
+
+    def _speak_readback(self):
+        rb = self.readback or {}
+        parts = [rb.get("speech") or ""]
+        if rb.get("question"):
+            q = rb["question"]
+            if q not in parts[0]:
+                parts.append(q)
+            if rb.get("options"):
+                parts.append("Options: " + "; ".join(rb["options"]) + ".")
+        elif "readback" not in self.help_given:
+            parts.append(self.mod().get("readback_hint", "Say go, change something, or stop."))
+            self.help_given.add("readback")
+        self.say(" ".join(p for p in parts if p))
+
+    def _status(self):
+        ph, m = self.phase, self.mod()
+        if ph == "idle":
+            msg = "Nothing running." + (" You have a saved draft. Say go, or double-press to hear it." if self.parked else "")
+        elif ph == "capture":
+            msg = f"{m.get('title')}: {len(self.photos)} photos so far."
+        elif ph == "describe":
+            msg = "Listening to your description. Say done when finished."
+        elif ph == "working":
+            secs = int(self.clock() - (self.work_started or self.clock()))
+            msg = f"{m.get('title')} is working, {secs} seconds so far."
+        elif ph in ("readback", "confirm_go"):
+            msg = "Waiting for you: " + ((self.readback or {}).get("question") or "say go, change something, or stop.")
+        else:
+            msg = f"{ph}."
+        self.say(msg, remember=False)
+
+    def _help(self):
+        ph = self.phase
+        tips = {
+            "idle": "Double-press the capture button, or say Hey Meta, start Glasses Bridge.",
+            "choose": "Say " + " or ".join(m.get("say", k) for k, m in self.modules.items()) + ".",
+            "capture": "Say photo, or press capture. Hold capture or say done when finished. Say scratch that to drop the last one.",
+            "describe": "Just talk. Say done, or stop talking for a few seconds, when finished.",
+            "working": "Say status, or cancel.",
+            "readback": "Say go, stop, later, repeat, or change the price to an amount.",
+            "confirm_go": "Say yes to confirm, or no.",
+        }
+        self.say(tips.get(ph, "Say cancel to stop."), remember=False)
+
+    def _cancel(self):
+        if self.phase == "idle":
+            if self.parked:
+                self.parked = None
+                return self.say("Dropped the saved draft from the glasses. Nothing was posted.")
+            return self.say("Nothing to cancel.", remember=False)
+        if self.phase in ("readback", "confirm_go") and self.job_id:
+            # Cancelling a finished draft means "stop" for the module; say so plainly.
+            return self._decision("stop")
+        if self.phase == "working":
+            self.say("Cancelled. If the draft finishes it will be kept, not posted.")
+        else:
+            self.say("Cancelled.")
+        self.chime("end")
+        self._sleep()
+
+    def _park(self, message, notify=False):
+        if self.job_id or self.photos:
+            self.parked = {"module": self.module, "job_id": self.job_id, "readback": self.readback,
+                           "photos": self.photos, "text": self.text_parts,
+                           "phase": "readback" if self.readback else ("describe" if self.text_parts else "capture")}
+        self.say(message)
+        if notify and self.readback:
+            self.emit("notify", title=self.mod().get("title", "Glasses"),
+                      body=(self.readback.get("speech") or "")[:200], only_if_background=False)
+        self.chime("sleep")
+        self._sleep(keep_parked=True)
+
+    def _resume_parked(self, quiet=False):
+        p, self.parked = self.parked, None
+        self._reset()
+        self.module, self.job_id, self.readback = p["module"], p["job_id"], p["readback"]
+        self.photos, self.text_parts = p["photos"], p["text"]
+        self.phase = p["phase"]
+        self.chime("wake")
+        if self.phase == "readback":
+            if not quiet:
+                self._speak_readback()
+            self.timer(self.s.readback_park, "readback_park")
+            self.listen(LISTEN_CMD)
+        elif self.phase == "capture":
+            self.emit("stream", on=True)
+            self.say(f"Back to {self.mod().get('title')}. {len(self.photos)} photos so far.")
+            self.listen(LISTEN_CMD)
+            self.timer(self.s.capture_nudge, "capture_nudge")
+        else:
+            self.say("Back to your description. Keep going, or say done.")
+            self.listen(LISTEN_DICTATE, endpoint_ms=int(self.s.describe_silence * 1000))
+        self.state()
+
+    def _finish(self, note):
+        self.emit("notify", title=self.mod().get("title", "Glasses"), body=note, only_if_background=True)
+        self._sleep()
+
+    def _sleep(self, keep_parked=False):
+        self.emit("stream", on=False)
+        self._reset()
+        self.listen(LISTEN_OFF)
+        self.state()

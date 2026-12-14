@@ -26,6 +26,10 @@ final class GlassesModel: ObservableObject {
     @Published var lastError: String?
     @Published var lastPhoto: UIImage?
 
+    /// Every glasses photo also goes here (main actor). The controls use it to
+    /// pass photos to the conductor during a capture.
+    var onPhoto: ((Data) -> Void)?
+
     private var session: DeviceSession?
     private var camera: MWDATCamera.Camera?
     private var stream: MWDATCamera.Stream?
@@ -178,6 +182,24 @@ final class GlassesModel: ObservableObject {
         return s
     }
 
+    // MARK: For the controls (VoiceController)
+
+    /// The device session, started if needed. Inputs and Speech hang off it.
+    func controlSession() async throws -> DeviceSession { try await ensureSession() }
+
+    /// The glasses the selector picked, for Voice Invocations.
+    var activeDevice: DeviceIdentifier? { selector?.activeDevice }
+
+    /// Takes one photo, starting the camera first if it is not running.
+    func capturePhotoStartingStream() async {
+        if !streamRunning {
+            await startStream()
+            // Give the camera a moment to deliver frames before asking for a still.
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+        takePhoto()
+    }
+
     // MARK: Video
 
     func startStream() async {
@@ -215,7 +237,10 @@ final class GlassesModel: ObservableObject {
             tokens.append(st.photoDataPublisher.listen { [weak self] photo in
                 let data = photo.data
                 socket.sendPhoto(data)
-                Task { @MainActor in self?.lastPhoto = UIImage(data: data) }
+                Task { @MainActor in
+                    self?.lastPhoto = UIImage(data: data)
+                    self?.onPhoto?(data)
+                }
             })
 
             camera = cam

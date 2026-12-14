@@ -1,0 +1,307 @@
+"""Glasses conductor for EVO-X1: the control plane between the glasses and the hub modules.
+
+The phone keeps two links to EVO-X1:
+  wss://.../glasses   media (video, photos)  -> receiver.py, port 8796 (unchanged)
+  wss://.../control   commands and speech    -> this file,   port 8797
+
+Phone -> conductor (JSON envelope {v, type, id, ts, payload}):
+  hello  {app, version, capabilities{inputs, speech, voice_invocation, tts}}  (again later = capabilities update)
+  input  {kind: capture|select|back|nav|button, press, direction}
+  speech {text, final, seq, source}
+  cmd    {name, arg}            wake, module, photo, done, cancel, go, yes, no, stop, repeat, status, help, later
+  binary [kind=3][flags][pts i64 BE][JPEG]   a photo taken for the current job
+
+Conductor -> phone:
+  say {text, interrupt}   chime {name}   listen {mode: off|command|dictation, endpoint_ms}
+  capture {action: photo}  stream {on}  state {...}  notify {title, body, only_if_background}
+
+Modules are called over HTTP with the hub contract (job.submit / job.decision -> job.readback / job.status).
+Standard library only. Listens on 127.0.0.1; publish on the tailnet with tailscale serve (never funnel).
+"""
+import asyncio, base64, json, os, sys, time, urllib.request, urllib.error
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import wsproto, flow, router  # noqa: E402
+
+ROOT = HERE.parent
+DATA = ROOT / "data" / "conductor"
+DATA.mkdir(parents=True, exist_ok=True)
+
+
+def load_json(name, default):
+    p = HERE / name
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
+
+
+CONF = load_json("conductor.json", {})
+RECEIVER_CONF = load_json("config.json", {})
+HOST = CONF.get("host", "127.0.0.1")
+PORT = int(os.environ.get("GB_CONDUCTOR_PORT", CONF.get("port", 8797)))
+ALLOWED = {s.lower() for s in CONF.get("allowed_logins", RECEIVER_CONF.get("allowed_logins", []))}
+NTFY = CONF.get("ntfy") or {}          # {"url": "http://127.0.0.1:8781", "topic": "..."} optional
+
+
+def modules():
+    m = load_json("modules.json", {})
+    m.pop("_doc", None)
+    over = CONF.get("module_endpoints", {})       # local override, e.g. a test stub
+    for k, v in over.items():
+        if k in m:
+            m[k]["endpoint"] = v
+    return m
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+    print(line, flush=True)
+    with open(ROOT / "data" / "conductor.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def envelope(type_, payload):
+    return {"v": 1, "type": type_, "id": f"c{time.time_ns()}",
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "payload": payload}
+
+
+class Conductor:
+    def __init__(self):
+        self.session = flow.Session(modules())
+        self.writer = None
+        self.phone = None            # hello payload
+        self.history = []            # last 50 messages both ways, for the status page
+        self.lock = asyncio.Lock()
+        self.greeted = False
+
+    # ---------------------------------------------------------------- outbound
+    async def dispatch(self):
+        out, calls = self.session.flush()
+        for m in out:
+            await self.send(m["type"], m["payload"])
+        for kind, module, payload in calls:
+            asyncio.get_running_loop().create_task(self.run_call(kind, module, payload))
+
+    async def send(self, type_, payload):
+        self.note("out", type_, payload)
+        if type_ == "notify" and (self.writer is None or not payload.get("only_if_background", True)):
+            await asyncio.get_running_loop().run_in_executor(None, push, payload)
+        w = self.writer
+        if w is None:
+            return
+        try:
+            w.write(wsproto.frame(0x1, json.dumps(envelope(type_, payload)).encode()))
+            await w.drain()
+        except (ConnectionError, RuntimeError):
+            self.writer = None
+
+    def note(self, direction, type_, payload):
+        brief = {k: v for k, v in payload.items() if k not in ("data_b64",)} if isinstance(payload, dict) else payload
+        self.history.append({"t": time.strftime("%H:%M:%S"), "dir": direction, "type": type_, "p": brief})
+        del self.history[:-60]
+
+    # ---------------------------------------------------------------- module calls
+    async def run_call(self, kind, module, payload):
+        loop = asyncio.get_running_loop()
+        mod = self.session.modules.get(module, {})
+        if kind == "classify":
+            try:
+                res = await loop.run_in_executor(None, router.classify, module, mod.get("title", module),
+                                                 payload["text"], payload["allowed"])
+            except Exception as e:
+                log(f"router failed: {e}")
+                res = {"intent": "unknown"}
+            async with self.lock:
+                self.session.on_classified(res)
+                await self.dispatch()
+            return
+        if kind == "submit":
+            folder = DATA / time.strftime("%Y%m%d-%H%M%S")
+            folder.mkdir(parents=True, exist_ok=True)
+            photos = []
+            for i, jpg in enumerate(payload["photos"], 1):
+                name = f"glasses-{i:02d}.jpg"
+                (folder / name).write_bytes(jpg)
+                photos.append({"name": name, "data_b64": base64.b64encode(jpg).decode()})
+            (folder / "transcript.txt").write_text(payload["transcript"], encoding="utf-8")
+            body = {"photos": photos, "transcript": payload["transcript"], "hints": {"via": "glasses"}}
+            msg_type = "job.submit"
+        else:
+            body, msg_type = payload, "job.decision"
+        log(f"{module} {msg_type} {'photos=%d' % len(body.get('photos', [])) if msg_type == 'job.submit' else body.get('decision')}")
+        ok, reply = await loop.run_in_executor(None, post, mod.get("endpoint"), msg_type, body)
+        log(f"{module} <- {reply.get('type') if ok else 'error'} "
+            f"{(reply.get('payload') or {}).get('status') if ok else reply.get('error')}")
+        async with self.lock:
+            self.session.on_job_result(kind, ok, reply)
+            await self.dispatch()
+
+    # ---------------------------------------------------------------- inbound
+    async def on_text(self, data: bytes):
+        try:
+            msg = json.loads(data)
+        except ValueError:
+            return
+        t, p = msg.get("type"), msg.get("payload") or {}
+        self.note("in", t, p)
+        s = self.session
+        async with self.lock:
+            if t == "hello":
+                self.phone = p
+                if self.greeted:
+                    s.capabilities = p.get("capabilities") or {}   # same link, just an update
+                else:
+                    self.greeted = True
+                    s.on_hello(p.get("capabilities") or {})
+            elif t == "input":
+                s.on_input(p.get("kind", ""), p.get("press", ""), p.get("direction", ""))
+            elif t == "speech":
+                s.on_speech(p.get("text", ""), bool(p.get("final")), p.get("seq"))
+            elif t == "cmd":
+                s.on_cmd(p.get("name", ""), p.get("arg"))
+            elif t == "ping":
+                await self.send("pong", {})
+            await self.dispatch()
+
+    async def on_binary(self, data: bytes):
+        if len(data) < 10 or data[0] != 3:
+            return
+        async with self.lock:
+            took = self.session.on_photo(data[10:])
+            self.note("in", "photo", {"bytes": len(data) - 10, "used": took})
+            await self.dispatch()
+
+    async def ticker(self):
+        while True:
+            await asyncio.sleep(0.25)
+            async with self.lock:
+                self.session.tick()
+                await self.dispatch()
+
+    # ---------------------------------------------------------------- server
+    async def handle(self, reader, writer):
+        req = await wsproto.read_request(reader)
+        if not req:
+            writer.close(); return
+        method, path, headers = req
+        login = headers.get("tailscale-user-login", "").lower()
+        if path.split("?")[0] == "/health":
+            return await http(writer, 200, "application/json", json.dumps(self.health()))
+        if ALLOWED and login not in ALLOWED:
+            log(f"refused {path} from login={login or '-'}")
+            return await http(writer, 403, "text/plain", "Not on the allowed Tailscale logins.")
+        if path.split("?")[0] == "/control" and headers.get("upgrade", "").lower() == "websocket":
+            return await self.control(reader, writer, headers)
+        if path.split("?")[0] == "/status.json":
+            return await http(writer, 200, "application/json", json.dumps(self.status(), default=str))
+        if path.split("?")[0] == "/":
+            return await http(writer, 200, "text/html; charset=utf-8", PAGE)
+        return await http(writer, 404, "text/plain", "not found")
+
+    async def control(self, reader, writer, headers):
+        await wsproto.handshake(writer, headers)
+        old, self.writer = self.writer, writer
+        self.greeted = False
+        if old is not None:
+            try:
+                old.write(wsproto.frame(0x8, b"")); old.close()
+            except Exception:
+                pass
+        log("phone connected")
+        try:
+            while True:
+                op, data = await reader_frame(reader)
+                if op == 0x8:
+                    break
+                if op == 0x9:
+                    writer.write(wsproto.frame(0xA, data)); await writer.drain(); continue
+                if op == 0x1:
+                    await self.on_text(data)
+                elif op == 0x2:
+                    await self.on_binary(data)
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+            pass
+        finally:
+            if self.writer is writer:
+                self.writer = None
+            log("phone disconnected")
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def health(self):
+        return {"ok": True, "service": "glasses-conductor", "port": PORT, "phone": self.writer is not None,
+                "phase": self.session.phase, "modules": {k: bool(v.get("endpoint")) for k, v in self.session.modules.items()}}
+
+    def status(self):
+        s = self.session
+        return {**self.health(), "module": s.module, "photos": len(s.photos), "job_id": s.job_id,
+                "readback": s.readback, "parked": bool(s.parked), "phone_hello": self.phone, "history": self.history[-40:]}
+
+
+async def reader_frame(reader):
+    return await wsproto.read_frame(reader)
+
+
+async def http(writer, code, ctype, body):
+    b = body.encode() if isinstance(body, str) else body
+    reason = {200: "OK", 403: "Forbidden", 404: "Not Found"}.get(code, "OK")
+    writer.write(f"HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(b)}\r\n"
+                 f"Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + b)
+    try:
+        await writer.drain()
+    finally:
+        writer.close()
+
+
+def post(endpoint, type_, payload, timeout=900):
+    if not endpoint:
+        return False, {"error": "that module isn't connected yet"}
+    req = urllib.request.Request(endpoint, data=json.dumps(envelope(type_, payload)).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return True, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:300].decode("utf-8", "replace")
+        return False, {"error": f"it answered {e.code}: {detail}"}
+    except Exception as e:
+        return False, {"error": f"it could not be reached ({type(e).__name__})"}
+
+
+def push(payload):
+    """iPhone notification through Mike's ntfy server when the app is not connected (optional)."""
+    if not NTFY.get("url") or not NTFY.get("topic"):
+        return
+    try:
+        req = urllib.request.Request(NTFY["url"].rstrip("/") + "/" + NTFY["topic"],
+                                     data=(payload.get("body") or "").encode(),
+                                     headers={"Title": payload.get("title", "Glasses")})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as e:
+        log(f"ntfy failed: {type(e).__name__}")
+
+
+PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Glasses conductor</title><style>body{font:15px system-ui;margin:16px;background:#111;color:#eee}
+td{padding:2px 8px;vertical-align:top}.in{color:#8cf}.out{color:#fc8}</style>
+<h2>Glasses conductor</h2><div id=s></div><table id=h></table><script>
+async function r(){const j=await (await fetch('status.json')).json();
+s.textContent=`phone ${j.phone?'connected':'not connected'} | phase ${j.phase} | module ${j.module||'-'} | photos ${j.photos} | job ${j.job_id||'-'}`;
+h.innerHTML=j.history.slice().reverse().map(e=>`<tr class=${e.dir}><td>${e.t}<td>${e.dir}<td>${e.type}<td>${JSON.stringify(e.p).slice(0,220).replace(/</g,'&lt;')}`).join('')}
+r();setInterval(r,1500)</script>"""
+
+
+async def main():
+    c = Conductor()
+    server = await asyncio.start_server(c.handle, HOST, PORT, limit=2 ** 20)
+    log(f"glasses conductor on {HOST}:{PORT}, modules: {', '.join(c.session.modules)}")
+    asyncio.get_running_loop().create_task(c.ticker())
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
