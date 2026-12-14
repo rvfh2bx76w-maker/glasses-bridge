@@ -63,6 +63,10 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/GlassesBridge.app Payload/
+          # Check what was built: version, and the Siri/Shortcuts metadata the App Intents need.
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" Payload/GlassesBridge.app/Info.plist
+          test -d Payload/GlassesBridge.app/Metadata.appintents || { echo "::error::App Intents metadata missing"; exit 1; }
+          ls Payload/GlassesBridge.app/Metadata.appintents
           # Xcode marks embedded framework binaries read-only (0555); Windows sideloaders
           # (iloader) then cannot re-sign them in place. Make everything owner-writable.
           chmod -R u+w Payload

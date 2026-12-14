@@ -198,7 +198,7 @@ struct SettingsView: View {
         } header: {
             Text("Siri and Shortcuts")
         } footer: {
-            Text("Say “Wake glasses in Glasses Bridge”, “Read screen with Glasses Bridge”, “List it with Glasses Bridge” or “Make a part with Glasses Bridge”. To use the Action button: Settings › Action Button › Shortcut › Glasses Bridge, then pick one.")
+            Text("Say “Wake glasses with Glasses Bridge”, “Read the screen with Glasses Bridge”, “List it with Glasses Bridge”, “Make a part with Glasses Bridge” or “Stop Glasses Bridge”. To use the Action button: Settings › Action Button › Shortcut › Glasses Bridge, then pick one.")
         }
     }
 }

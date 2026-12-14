@@ -81,7 +81,7 @@ struct StopGlassesIntent: AppIntent {
 struct GlassesShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: WakeGlassesIntent(),
-                    phrases: ["Wake \(.applicationName)", "Wake my glasses with \(.applicationName)"],
+                    phrases: ["Wake glasses with \(.applicationName)", "Wake \(.applicationName)"],
                     shortTitle: "Wake glasses", systemImageName: "eyeglasses")
         AppShortcut(intent: ReadScreenIntent(),
                     phrases: ["Read the screen with \(.applicationName)", "\(.applicationName) read screen"],

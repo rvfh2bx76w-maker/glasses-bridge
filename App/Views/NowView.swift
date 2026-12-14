@@ -285,7 +285,7 @@ struct IdleCard: View {
 
     private var hint: String {
         if voice.buttonsActive { return "Double tap the glasses, or tap Wake below." }
-        return "Tap Wake below, or use Siri: “Wake glasses in Glasses Bridge.”"
+        return "Tap Wake below, or use Siri: “Wake glasses with Glasses Bridge.”"
     }
 }
 
