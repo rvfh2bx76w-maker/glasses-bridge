@@ -1,0 +1,26 @@
+{
+  "_doc": "Modules the glasses can drive. Each speaks the hub contract (job.submit, job.readback, job.decision, job.status) at endpoint.",
+  "list-it": {
+    "title": "List it",
+    "say": "list it",
+    "default": true,
+    "phrases": ["list it", "list this", "sell this", "sell it", "make a listing", "ebay"],
+    "endpoint": "http://127.0.0.1:8795/v1/messages",
+    "photos": {"min": 3, "max": 8},
+    "needs_transcript": true,
+    "working_say": "Working on the listing: identifying it, checking sold prices and shipping. I'll tell you when it's ready.",
+    "readback_hint": "Say go to mark it ready, change the price, stop, or later.",
+    "go_confirm": "Mark this listing ready to post? Say yes to confirm."
+  },
+  "make-a-part": {
+    "title": "Make a part",
+    "say": "make a part",
+    "phrases": ["make a part", "print a part", "design a part", "make a part for"],
+    "endpoint": null,
+    "photos": {"min": 1, "max": 6},
+    "needs_transcript": true,
+    "working_say": "Working on the part: checking your measurements and the design. I'll read it back before anything prints.",
+    "readback_hint": "Say go to send it to the printer, change a measurement, stop, or later.",
+    "go_confirm": "Send this part to the printer? Say yes to confirm."
+  }
+}

@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchScreen</key>
@@ -82,7 +82,9 @@
 		<string>_bonjour._tcp</string>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Glasses Bridge can carry your glasses microphone to your server.</string>
+	<string>Glasses Bridge listens for your spoken commands and descriptions through your glasses.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Glasses Bridge turns your spoken commands and descriptions into text, on this iPhone when it can.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Glasses Bridge sends the glasses feed to your server.</string>
 </dict>

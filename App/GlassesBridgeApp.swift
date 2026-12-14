@@ -4,6 +4,7 @@ import MWDATCore
 @main
 struct GlassesBridgeApp: App {
     @StateObject private var glasses = GlassesModel()
+    @StateObject private var voice = VoiceController()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -16,12 +17,21 @@ struct GlassesBridgeApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(glasses)
-                .onAppear { glasses.start() }
+                .environmentObject(voice)
+                .onAppear {
+                    glasses.start()
+                    voice.attach(glasses)
+                }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { glasses.appBecameActive() }
+                    if phase == .active {
+                        glasses.appBecameActive()
+                        voice.appBecameActive()
+                    }
                 }
                 .onOpenURL { url in
-                    // Meta AI sends you back here after you approve the app.
+                    // glassesbridge://wake and friends come from Shortcuts; anything
+                    // else is Meta AI sending you back after you approve the app.
+                    if voice.handle(url: url) { return }
                     Task { _ = try? await Wearables.shared.handleUrl(url) }
                 }
         }
