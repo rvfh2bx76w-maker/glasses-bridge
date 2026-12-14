@@ -3,76 +3,87 @@ import CoreMedia
 import UIKit
 import MWDATCore
 import MWDATCamera
+import BridgeCore
 
-/// Owns the Meta toolkit: registration, the device session, and one camera stream.
+/// Owns the Meta toolkit: registration, the device list, the one device
+/// session, and the camera stream.
 ///
 /// Video comes from the glasses as HEVC (hvc1) over Bluetooth Classic and is
-/// forwarded as-is, with no re-encode, so the phone does very little work.
+/// forwarded as-is, with no re-encode. hvc1 is also the only format that keeps
+/// delivering while the app is in the background.
 @MainActor
 final class GlassesModel: ObservableObject {
-    @Published var registration = "Unknown"
-    @Published var isRegistered = false
-    @Published var deviceCount = 0
-    @Published var glassesReady = false
-    @Published var deviceDetail = "none seen"
-    @Published var needsFirmwareUpdate = false
-    @Published var sessionState = "none"
-    @Published var streamState = "stopped"
-    @Published var streamRunning = false
-    @Published var frames = 0
-    @Published var fps = 0.0
-    @Published var bytesPerSecond = 0
-    @Published var socketState = "off"
+    @Published private(set) var registration: Registration = .unknown
+    @Published private(set) var deviceCount = 0
+    @Published private(set) var glassesReady = false
+    @Published private(set) var glassesName: String?
+    @Published private(set) var linkConnected = false
+    @Published private(set) var needsFirmwareUpdate = false
+    @Published private(set) var needsGlassesAppUpdate = false
+    @Published private(set) var battery: Int?
+    @Published private(set) var worn: Bool?
+    @Published private(set) var hingesOpen: Bool?
+    @Published private(set) var sessionState = "none"
+    @Published private(set) var streamState = "stopped"
+    @Published private(set) var streamRunning = false
+    @Published private(set) var frames = 0
+    @Published private(set) var fps = 0.0
+    @Published private(set) var bytesPerSecond = 0
+    @Published private(set) var lastPhoto: UIImage?
     @Published var lastError: String?
-    @Published var lastPhoto: UIImage?
-    @Published var screenState = ""
-    @Published var screenText = ""
-    @Published var screenBusy = false
 
-    /// Every glasses photo also goes here (main actor). The controls use it to
-    /// pass photos to the conductor during a capture.
+    /// Every glasses photo (main actor).
     var onPhoto: ((Data) -> Void)?
+    /// The glasses were put back on (after being taken off).
+    var onDonned: (() -> Void)?
+    /// The device session ended (glasses off, out of range, toolkit stopped it).
+    var onSessionEnded: (() -> Void)?
+    /// The selector found (true) or lost (false) the glasses.
+    var onReadyChanged: ((Bool) -> Void)?
+
+    weak var media: MediaSender?
 
     private var session: DeviceSession?
     private var camera: MWDATCamera.Camera?
     private var stream: MWDATCamera.Stream?
-    private var tokens: [any AnyListenerToken] = []
+    private var streamTokens: [any AnyListenerToken] = []
+    private var deviceTokens: [any AnyListenerToken] = []
+    private var watchedDevice: DeviceIdentifier?
     private var watchers: [Task<Void, Never>] = []
+    private var sessionWatchers: [Task<Void, Never>] = []
     private var ticker: Task<Void, Never>?
     private let counter = FrameCounter()
-    private let socket = BridgeSocket()
-    /// One selector for the app's life. A selector made at the moment of the tap
-    /// has not heard about the glasses yet and makes createSession throw
+    /// One selector for the app's life. A selector made at the moment of a tap
+    /// hasn't heard about the glasses yet and makes createSession throw
     /// noEligibleDevice, so this one is made at launch and kept.
     private var selector: AutoDeviceSelector?
-    private var serverURL: URL?
-    private var serverToken = ""
-    private var reconnectTask: Task<Void, Never>?
+    private var sessionStarting: Task<DeviceSession, Error>?
 
     private let sessionStartTimeout: UInt64 = 15
 
-    // MARK: Registration
+    // MARK: Start
 
     func start() {
         guard watchers.isEmpty else { return }
-        socket.onMessage = { [weak self] type, payload in
-            Task { @MainActor in self?.serverMessage(type, payload) }
-        }
-        socket.onState = { [weak self] state in
-            Task { @MainActor in self?.socketChanged(state) }
-        }
         let sel = AutoDeviceSelector(wearables: Wearables.shared)
         selector = sel
         watchers.append(Task { [weak self] in
             for await id in sel.activeDeviceStream() {
-                self?.glassesReady = (id != nil)
+                guard let self else { return }
+                let ready = id != nil
+                let changed = ready != self.glassesReady
+                self.glassesReady = ready
+                self.watchDevice(id)
+                if changed {
+                    blog("glasses", ready ? "glasses ready" : "glasses gone")
+                    self.onReadyChanged?(ready)
+                }
             }
         })
         watchers.append(Task { [weak self] in
             for await state in Wearables.shared.registrationStateStream() {
                 guard let self else { return }
-                self.registration = String(describing: state)
-                self.isRegistered = (state == .registered)
+                self.registration = GlassesModel.map(state)
             }
         })
         watchers.append(Task { [weak self] in
@@ -84,6 +95,16 @@ final class GlassesModel: ObservableObject {
         })
     }
 
+    private static func map(_ s: RegistrationState) -> Registration {
+        switch s {
+        case .registered: return .registered
+        case .registering: return .registering
+        case .available: return .notRegistered
+        case .unavailable: return .unavailable
+        @unknown default: return .unknown
+        }
+    }
+
     func register() {
         Task {
             do {
@@ -91,33 +112,88 @@ final class GlassesModel: ObservableObject {
                 try await Wearables.shared.startRegistration()
                 lastError = nil
             } catch {
-                lastError = "Registration failed: \(error)"
+                lastError = "Meta AI registration didn't start: \(error.localizedDescription)"
+                blog("glasses", lastError ?? "")
             }
         }
-    }
-
-    private func describeDevices(_ ids: [DeviceIdentifier]) {
-        var lines: [String] = []
-        var update = false
-        for id in ids {
-            guard let d = Wearables.shared.deviceForIdentifier(id) else { continue }
-            let compat = d.compatibility()
-            if compat == .deviceUpdateRequired { update = true }
-            lines.append("\(d.nameOrId()): link \(d.linkState), \(compat)")
-        }
-        deviceDetail = lines.isEmpty ? "none seen" : lines.joined(separator: "\n")
-        needsFirmwareUpdate = update
     }
 
     func openFirmwareUpdate() {
         Task {
             do { try await Wearables.shared.openFirmwareUpdate() }
-            catch { lastError = "Could not open the update in Meta AI: \(error)" }
+            catch { lastError = "Couldn't open the update in Meta AI: \(error.localizedDescription)" }
+        }
+    }
+
+    func openGlassesAppUpdate() {
+        Task {
+            do { try await Wearables.shared.openDATGlassesAppUpdate() }
+            catch { lastError = "Couldn't open the update in Meta AI: \(error.localizedDescription)" }
+        }
+    }
+
+    // MARK: Devices
+
+    private func describeDevices(_ ids: [DeviceIdentifier]) {
+        var update = false
+        var appUpdate = false
+        var connected = false
+        var name: String?
+        for id in ids {
+            guard let d = Wearables.shared.deviceForIdentifier(id) else { continue }
+            let compat = d.compatibility()
+            if compat == .deviceUpdateRequired { update = true }
+            if compat == .sdkUpdateRequired { appUpdate = true }
+            if d.linkState == .connected { connected = true }
+            if name == nil || d.linkState == .connected { name = d.nameOrId() }
+        }
+        needsFirmwareUpdate = update
+        needsGlassesAppUpdate = appUpdate
+        linkConnected = connected
+        glassesName = name
+    }
+
+    /// Follows battery, worn and hinge state of the selected glasses.
+    private func watchDevice(_ id: DeviceIdentifier?) {
+        guard id != watchedDevice else { return }
+        watchedDevice = id
+        let old = deviceTokens
+        deviceTokens = []
+        Task { for t in old { await t.cancel() } }
+        guard let id, let device = Wearables.shared.deviceForIdentifier(id) else {
+            battery = nil; worn = nil; hingesOpen = nil
+            return
+        }
+        apply(device.batteryLevel, device.donState, device.hingeState, device.linkState)
+        deviceTokens.append(device.addDeviceStateListener { [weak self] state in
+            Task { @MainActor in
+                self?.apply(state.batteryLevel, state.donState, state.hingeState, state.linkState)
+            }
+        })
+    }
+
+    private func apply(_ batteryLevel: Int?, _ don: DonState, _ hinge: HingeState, _ link: LinkState) {
+        battery = batteryLevel
+        let wasWorn = worn
+        switch don {
+        case .donned: worn = true
+        case .doffed: worn = false
+        default: worn = nil
+        }
+        switch hinge {
+        case .open: hingesOpen = true
+        case .closed: hingesOpen = false
+        default: hingesOpen = nil
+        }
+        if link == .connected { linkConnected = true } else if link == .disconnected { linkConnected = false }
+        if wasWorn == false && worn == true {
+            blog("glasses", "put back on")
+            onDonned?()
         }
     }
 
     /// Waits up to `seconds` for the selector to pick a pair of glasses.
-    private func waitForGlasses(seconds: UInt64) async -> Bool {
+    func waitForGlasses(seconds: UInt64) async -> Bool {
         guard let sel = selector else { return false }
         if sel.activeDevice != nil { return true }
         return await withTaskGroup(of: Bool.self) { group in
@@ -135,30 +211,79 @@ final class GlassesModel: ObservableObject {
         }
     }
 
+    /// The glasses the selector picked, for Voice Invocations.
+    var activeDevice: DeviceIdentifier? { selector?.activeDevice }
+
+    // MARK: Permissions (Meta AI)
+
+    /// Checks without asking. Needs glasses connected.
+    func permission(_ p: Permission) async -> PermissionState {
+        guard glassesReady else { return .cannotCheck("Connect the glasses to check.") }
+        do {
+            let status = try await Wearables.shared.checkPermissionStatus(p)
+            return status == .granted ? .granted : .notAsked
+        } catch {
+            return .cannotCheck("Couldn't check: \(error.localizedDescription)")
+        }
+    }
+
+    /// Asks Meta AI only when not already granted, so "Always allow" isn't
+    /// asked again on every start.
+    @discardableResult
+    func ensurePermission(_ p: Permission) async -> Bool {
+        do {
+            var status = try await Wearables.shared.checkPermissionStatus(p)
+            if status != .granted { status = try await Wearables.shared.requestPermission(p) }
+            return status == .granted
+        } catch {
+            lastError = "Meta AI permission: \(error.localizedDescription)"
+            return false
+        }
+    }
+
     // MARK: Session
 
-    private func ensureSession() async throws -> DeviceSession {
-        if let s = session, s.state == .stopped { session = nil }
+    /// The device session, started if needed. Inputs, Speech and the camera hang off it.
+    func controlSession() async throws -> DeviceSession {
+        if let s = session, s.state == .started { return s }
+        if let running = sessionStarting { return try await running.value }
+        let t = Task { try await self.startSession() }
+        sessionStarting = t
+        defer { sessionStarting = nil }
+        return try await t.value
+    }
+
+    var hasLiveSession: Bool { session?.state == .started }
+
+    private func startSession() async throws -> DeviceSession {
+        if let s = session, s.state == .stopped { dropSession() }
         if session == nil {
             if selector == nil { start() }
-            guard await waitForGlasses(seconds: 10), let sel = selector else {
-                throw BridgeError.noGlasses
-            }
+            guard await waitForGlasses(seconds: 10), let sel = selector else { throw BridgeError.noGlasses }
             let s = try Wearables.shared.createSession(deviceSelector: sel)
             session = s
-            watchers.append(Task { [weak self] in
+            sessionWatchers.append(Task { [weak self] in
                 for await state in s.stateStream() {
                     guard let self, self.session === s else { return }
                     self.sessionState = String(describing: state)
-                    if state == .stopped { self.session = nil; self.clearStream() }
+                    if state == .stopped {
+                        blog("glasses", "session stopped")
+                        self.dropSession()
+                        self.clearStream()
+                        self.onSessionEnded?()
+                    }
                 }
             })
-            watchers.append(Task { [weak self] in
-                for await error in s.errorStream() { self?.lastError = "Session: \(error)" }
+            sessionWatchers.append(Task { [weak self] in
+                for await error in s.errorStream() {
+                    self?.lastError = "Glasses session: \(error.localizedDescription)"
+                    blog("glasses", "session error: \(error)")
+                }
             })
         }
         guard let s = session else { throw BridgeError.noSession }
         if s.state == .started { return s }
+        if s.state == .paused { s.resume() }
 
         // Take the state stream before start() so no change is missed.
         let states = s.stateStream()
@@ -180,75 +305,78 @@ final class GlassesModel: ObservableObject {
             group.cancelAll()
             return first
         }
-        guard started else {
+        guard started || s.state == .started else {
             s.stop()
-            session = nil
+            dropSession()
             throw BridgeError.sessionDidNotStart
         }
         return s
     }
 
-    // MARK: For the controls (VoiceController)
+    private func dropSession() {
+        session = nil
+        sessionState = "none"
+        let old = sessionWatchers
+        sessionWatchers = []
+        for t in old { t.cancel() }
+    }
 
-    /// The device session, started if needed. Inputs and Speech hang off it.
-    func controlSession() async throws -> DeviceSession { try await ensureSession() }
+    // MARK: Video
 
-    /// The glasses the selector picked, for Voice Invocations.
-    var activeDevice: DeviceIdentifier? { selector?.activeDevice }
-
-    /// Takes one photo, starting the camera first if it is not running.
+    /// Takes one photo, starting the camera first if it isn't running.
     func capturePhotoStartingStream() async {
         if !streamRunning {
-            await startStream()
+            guard await startStream() == .running else { return }
             // Give the camera a moment to deliver frames before asking for a still.
             try? await Task.sleep(nanoseconds: 1_200_000_000)
         }
         takePhoto()
     }
 
-    // MARK: Video
+    enum VideoStart: Equatable {
+        case running, noGlasses, notAllowed, failed(String)
+    }
 
-    func startStream() async {
-        guard !streamRunning else { return }
+    /// Starts the camera.
+    @discardableResult
+    func startStream() async -> VideoStart {
+        if streamRunning { return .running }
+        guard await waitForGlasses(seconds: 8) else {
+            lastError = BridgeError.noGlasses.localizedDescription
+            return .noGlasses
+        }
+        guard await ensurePermission(.camera) else {
+            lastError = "The glasses camera isn't allowed. Allow it in Meta AI."
+            return .notAllowed
+        }
         do {
-            // Ask Meta AI only when the camera is not already granted. Calling
-            // requestPermission every time sends him to the Meta AI app on
-            // every start, even after "Always allow".
-            var status = try await Wearables.shared.checkPermissionStatus(.camera)
-            if status != .granted {
-                status = try await Wearables.shared.requestPermission(.camera)
-            }
-            guard status == .granted else {
-                lastError = "Camera access was not granted (\(status)). Approve it in the Meta AI app."
-                return
-            }
-            let s = try await ensureSession()
-            let config = StreamConfiguration(videoCodec: .hvc1,
-                                             audioCodec: nil,
-                                             resolution: .high,
-                                             frameRate: 15)
+            let s = try await controlSession()
+            let config = StreamConfiguration(videoCodec: .hvc1, audioCodec: nil, resolution: .high, frameRate: 15)
             guard let cam = try s.addCamera(config: config) else { throw BridgeError.noCamera }
             let st = cam.stream
 
             counter.reset()
             let counter = self.counter
-            let socket = self.socket
+            let media = self.media
             // Called on the toolkit's own thread. Copy the bytes and return quickly
             // so the toolkit gets its frame buffer back.
-            tokens.append(st.videoFramePublisher.listen { frame in
+            streamTokens.append(st.videoFramePublisher.listen { frame in
                 let packet = HEVCPacket.from(frame.sampleBuffer)
                 counter.add(bytes: packet?.data.count ?? 0)
-                if let packet { socket.sendVideo(packet) }
+                if let packet { media?.sendVideo(packet) }
             })
-            tokens.append(st.statePublisher.listen { [weak self] state in
+            streamTokens.append(st.statePublisher.listen { [weak self] state in
                 Task { @MainActor in self?.streamState = String(describing: state) }
             })
-            tokens.append(st.errorPublisher.listen { [weak self] error in
-                Task { @MainActor in self?.lastError = "Stream: \(error)" }
+            streamTokens.append(st.errorPublisher.listen { [weak self] error in
+                Task { @MainActor in
+                    self?.lastError = "Video: \(error.localizedDescription)"
+                    blog("glasses", "stream error: \(error)")
+                }
             })
-            tokens.append(st.photoDataPublisher.listen { [weak self] photo in
+            streamTokens.append(st.photoDataPublisher.listen { [weak self] photo in
                 let data = photo.data
-                socket.sendPhoto(data)
+                media?.sendPhoto(data)
                 Task { @MainActor in
                     self?.lastPhoto = UIImage(data: data)
                     self?.onPhoto?(data)
@@ -261,37 +389,63 @@ final class GlassesModel: ObservableObject {
             lastError = nil
             st.start()
             startTicker()
+            blog("glasses", "video started")
+            return .running
         } catch {
-            lastError = "Could not start video: \(error)"
+            lastError = "Video didn't start: \(error.localizedDescription)"
+            blog("glasses", lastError ?? "")
             clearStream()
+            return .failed(error.localizedDescription)
         }
     }
 
-    func takePhoto() {
-        guard let stream, stream.capturePhoto(format: .jpeg) else {
-            lastError = "The glasses did not take a photo."
-            return
+    /// Waits until the first video frames have arrived (up to `seconds`).
+    func waitForFrames(seconds: Double) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        let start = counter.total
+        while Date() < deadline {
+            if counter.total > start + 3 { return true }
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
+        return counter.total > start
+    }
+
+    @discardableResult
+    func takePhoto() -> Bool {
+        guard let stream, stream.capturePhoto(format: .jpeg) else {
+            lastError = "The glasses didn't take a photo."
+            return false
+        }
+        return true
     }
 
     func stopStream() {
         stream?.stop()
         camera?.stop()
         clearStream()
+        blog("glasses", "video stopped")
     }
 
     private func clearStream() {
-        let old = tokens
-        tokens = []
+        let old = streamTokens
+        streamTokens = []
         Task { for t in old { await t.cancel() } }
         stream = nil
         camera = nil
         streamRunning = false
+        streamState = "stopped"
         ticker?.cancel()
         ticker = nil
         fps = 0
         bytesPerSecond = 0
     }
+
+    var statsPayload: [String: JSONValue] {
+        ["frames": .number(Double(frames)), "fps": .number((fps * 10).rounded() / 10),
+         "bytesPerSecond": .number(Double(bytesPerSecond))]
+    }
+
+    var onStats: (() -> Void)?
 
     private func startTicker() {
         ticker?.cancel()
@@ -303,77 +457,8 @@ final class GlassesModel: ObservableObject {
                 self.frames = snap.total
                 self.fps = snap.fps
                 self.bytesPerSecond = snap.bytesPerSecond
-                self.socket.sendStats(frames: snap.total, fps: snap.fps, bytesPerSecond: snap.bytesPerSecond)
+                self.onStats?()
             }
-        }
-    }
-
-    // MARK: Server link
-
-    func connectServer(url: String, token: String) {
-        guard let u = URL(string: url) else { return }
-        serverURL = u
-        serverToken = token
-        reconnectTask?.cancel()
-        socket.connect(url: u, token: token)
-    }
-
-    func disconnectServer() {
-        serverURL = nil
-        reconnectTask?.cancel()
-        socket.disconnect()
-    }
-
-    /// The link drops whenever iOS pauses the app, for example while Meta AI asks
-    /// for camera access. Reconnect on our own until the user taps Disconnect.
-    private func socketChanged(_ state: String) {
-        socketState = state
-        guard state == "dropped" || state == "failed", serverURL != nil else { return }
-        reconnectTask?.cancel()
-        reconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled, let self, let u = self.serverURL else { return }
-            self.socketState = "reconnecting"
-            self.socket.connect(url: u, token: self.serverToken)
-        }
-    }
-
-    // MARK: Read screen
-
-    /// Point the glasses at a screen and hold still: the server keeps the next
-    /// 2 seconds of video, stacks the frames to remove moiré, and reads the text.
-    func readScreen() {
-        guard streamRunning, socketState == "connected" else {
-            screenState = "Start video and connect to the server first."
-            return
-        }
-        screenBusy = true
-        screenState = "Hold still for 2 seconds..."
-        socket.requestScreenCapture(seconds: 2)
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
-            guard let self, self.screenBusy else { return }
-            self.screenState = "Reading..."
-        }
-    }
-
-    private func serverMessage(_ type: String, _ payload: [String: Any]) {
-        guard type == "screen.result" else { return }
-        screenBusy = false
-        let text = payload["text"] as? String ?? ""
-        let error = payload["error"] as? String
-        if (payload["state"] as? String) == "done" {
-            screenText = text.isEmpty ? "(no text found)" : text
-            screenState = error ?? "Done. Copy it below or see the picture on the EVO-X1 page."
-        } else {
-            screenState = "Did not work: " + (error ?? "unknown problem")
-        }
-    }
-
-    /// Called when the app comes back to the front.
-    func appBecameActive() {
-        if let u = serverURL, socketState != "connected", socketState != "connecting" {
-            socket.connect(url: u, token: serverToken)
         }
     }
 }
@@ -383,9 +468,9 @@ enum BridgeError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noSession: return "No glasses session. Put the glasses on and open the hinges."
-        case .sessionDidNotStart: return "The glasses did not start a session in time. Try again."
-        case .noCamera: return "These glasses did not offer a camera to this app."
-        case .noGlasses: return "No glasses ready. Put them on, open the hinges, check Meta AI shows them connected, then try again."
+        case .sessionDidNotStart: return "The glasses didn't start a session in time."
+        case .noCamera: return "These glasses didn't offer a camera to this app."
+        case .noGlasses: return "No glasses connected. Put them on, open the hinges, and check Meta AI shows them connected."
         }
     }
 }
@@ -393,23 +478,25 @@ enum BridgeError: LocalizedError {
 /// Counts frames from the toolkit's thread; read once a second on the main actor.
 final class FrameCounter: @unchecked Sendable {
     private let lock = NSLock()
-    private var total = 0
+    private var _total = 0
     private var windowFrames = 0
     private var windowBytes = 0
     private var windowStart = Date()
 
+    var total: Int { lock.lock(); defer { lock.unlock() }; return _total }
+
     func reset() {
-        lock.lock(); total = 0; windowFrames = 0; windowBytes = 0; windowStart = Date(); lock.unlock()
+        lock.lock(); _total = 0; windowFrames = 0; windowBytes = 0; windowStart = Date(); lock.unlock()
     }
 
     func add(bytes: Int) {
-        lock.lock(); total += 1; windowFrames += 1; windowBytes += bytes; lock.unlock()
+        lock.lock(); _total += 1; windowFrames += 1; windowBytes += bytes; lock.unlock()
     }
 
     func tick() -> (total: Int, fps: Double, bytesPerSecond: Int) {
         lock.lock(); defer { lock.unlock() }
         let elapsed = max(Date().timeIntervalSince(windowStart), 0.001)
-        let result = (total, Double(windowFrames) / elapsed, Int(Double(windowBytes) / elapsed))
+        let result = (_total, Double(windowFrames) / elapsed, Int(Double(windowBytes) / elapsed))
         windowFrames = 0; windowBytes = 0; windowStart = Date()
         return result
     }
