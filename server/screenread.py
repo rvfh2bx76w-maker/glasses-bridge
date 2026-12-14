@@ -71,7 +71,7 @@ def decode(ff, src, first, count):
                            text=True, creationflags=NOWIN).stderr
     m = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", probe)
     if not m:
-        raise RuntimeError("could not read the video size")
+        raise RuntimeError("no usable video came in from the glasses; hold still and try again")
     w, h = int(m.group(1)), int(m.group(2))
     pick = f"select='between(n\\,{first}\\,{first + count - 1})'"
     r = subprocess.run([ff, "-loglevel", "error", "-i", str(src), "-vf", pick, "-fps_mode", "passthrough",
