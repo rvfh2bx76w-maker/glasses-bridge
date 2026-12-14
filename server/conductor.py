@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import wsproto, flow, router, logutil  # noqa: E402
+import wsproto, flow, router, logutil, ts_peer  # noqa: E402
 
 ROOT = HERE.parent
 DATA = logutil.data_dir() / "conductor"
@@ -229,7 +229,7 @@ class Conductor:
         if not req:
             writer.close(); return
         method, path, headers = req
-        login = headers.get("tailscale-user-login", "").lower()
+        login = ts_peer.stream_login(writer, headers, CONF)
         if path.split("?")[0] == "/health":
             return await http(writer, 200, "application/json", json.dumps(self.health()))
         if ALLOWED and login not in ALLOWED:

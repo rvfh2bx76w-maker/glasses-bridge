@@ -147,8 +147,10 @@ class Bridge:
             return
         method, path, headers = req
         p = path.split("?")[0]
-        login = headers.get("tailscale-user-login", "").lower()
-        ok = login in ALLOWED
+        # Believed only when the connection is Tailscale's own serve proxy (ts_peer.py): any
+        # other program on EVO-X1 can reach 127.0.0.1:8796 and write this header itself.
+        login = receiver.login_of(writer, headers)
+        ok = bool(login) and login in ALLOWED
         try:
             if p == "/health":
                 return await http(writer, 200, "application/json", json.dumps(self.health(ok)))

@@ -33,7 +33,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import logutil, wsproto  # noqa: E402
+import logutil, wsproto, ts_peer  # noqa: E402
 
 ROOT = HERE.parent
 DATA_ROOT = logutil.data_dir()
@@ -461,8 +461,13 @@ def http(writer, status, ctype, body: bytes):
                  "Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + body)
 
 
-def allowed(headers):
-    login = headers.get("tailscale-user-login", "").lower()
+def login_of(writer, headers):
+    """Caller's Tailscale login, believed only when it came through Tailscale's own proxy."""
+    return ts_peer.stream_login(writer, headers, CONFIG)
+
+
+def allowed(headers, writer=None):
+    login = login_of(writer, headers) if writer is not None else ""
     return login in ALLOWED, login
 
 
@@ -566,7 +571,7 @@ async def handle(reader, writer):
     except Exception:
         writer.close()
         return
-    ok, login = allowed(headers)
+    ok, login = allowed(headers, writer)
     if not ok:
         log(f"refused {path} from login={login or '(none)'}")
         http(writer, "403 Forbidden", "text/plain", b"Not allowed.\n")
