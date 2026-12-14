@@ -46,10 +46,13 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             | tail -n 80
 
-      - name: Package the .ipa (Sideloadly signs it on Helios)
+      - name: Package the .ipa (iloader signs it on Helios)
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/GlassesBridge.app Payload/
+          # Xcode marks embedded framework binaries read-only (0555); Windows sideloaders
+          # (iloader) then cannot re-sign them in place. Make everything owner-writable.
+          chmod -R u+w Payload
           zip -qry GlassesBridge.ipa Payload
           ls -l GlassesBridge.ipa
 
