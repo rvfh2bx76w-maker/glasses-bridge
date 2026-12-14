@@ -32,6 +32,8 @@
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
 			<key>CFBundleURLName</key>
 			<string>io.local.glassesbridge</string>
 			<key>CFBundleURLSchemes</key>
@@ -65,11 +67,20 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>bluetooth-central</string>
 		<string>bluetooth-peripheral</string>
+		<string>processing</string>
 		<string>external-accessory</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Glasses Bridge connects to your Meta glasses over Bluetooth.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>Glasses Bridge connects to your Meta glasses over Bluetooth.</string>
+	<!-- Matches Meta's CameraAccess sample. -->
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_bonjour._tcp</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Glasses Bridge can carry your glasses microphone to your server.</string>
 	<key>NSLocalNetworkUsageDescription</key>
