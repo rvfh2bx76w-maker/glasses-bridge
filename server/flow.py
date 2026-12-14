@@ -40,6 +40,7 @@ class Session:
         self.help_given = set()
         self._reset()
         self.parked = None          # an open job he can come back to: dict(module, job_id, readback)
+        self.on_external = None     # bridge hook: fn(name) for actions that live outside the flow
 
     # ------------------------------------------------------------------ helpers
     def _reset(self):
@@ -54,6 +55,29 @@ class Session:
 
     def mod(self):
         return self.modules.get(self.module or "", {})
+
+    READ_SCREEN = ("read the screen", "read screen", "read this screen", "read this",
+                   "read that", "read it", "what does it say", "what does that say", "read the text")
+
+    def _extra_names(self):
+        return ["read the screen"] if self.on_external else []
+
+    def _choices(self):
+        names = [m.get("say", k) for k, m in self.modules.items() if m.get("enabled", True)]
+        return " or ".join(names + self._extra_names())
+
+    def _wants_read_screen(self, text):
+        if not self.on_external:
+            return False
+        drop = {"please", "can", "could", "you", "hey", "okay", "ok", "now"}
+        t = " ".join(w for w in intents.norm(text).split() if w not in drop)
+        return t in self.READ_SCREEN
+
+    def _read_screen(self):
+        self._reset()
+        self.emit("listen", mode="off")
+        self.state()
+        self.on_external("read-screen")
 
     def emit(self, type_, **payload):
         self.out.append({"type": type_, "payload": payload})
@@ -262,7 +286,7 @@ class Session:
                 return self._resume_parked()
             self.phase = "choose"
             self.chime("wake")
-            names = " or ".join(m.get("say", mid) for mid, m in self.modules.items() if m.get("enabled", True))
+            names = self._choices()
             self.say(f"Ready. Say {names}." if "choose" not in self.help_given else "Ready.")
             self.help_given.add("choose")
             self.listen(LISTEN_CMD)
@@ -368,6 +392,8 @@ class Session:
     def _final_speech(self, text):
         ph = self.phase
         cmd = intents.command(text)
+        if ph in ("idle", "choose") and self._wants_read_screen(text):
+            return self._read_screen()
         if ph == "idle":
             mid = intents.module_for(text, self.modules)
             if mid:
@@ -381,7 +407,7 @@ class Session:
                 return self._start_module(mid)
             if cmd:
                 return self._verb(cmd)
-            return self.say("Say " + " or ".join(m.get("say", k) for k, m in self.modules.items()) + ".")
+            return self.say("Say " + self._choices() + ".")
         if ph in ("readback", "confirm_go"):
             if ph == "confirm_go" and cmd not in ("yes", "no", "stop", "cancel", "repeat", "status", "help"):
                 # anything else while confirming means "not yet"; handle it as a readback utterance
@@ -573,7 +599,7 @@ class Session:
         ph = self.phase
         tips = {
             "idle": "Double-press the capture button, or say Hey Meta, start Glasses Bridge.",
-            "choose": "Say " + " or ".join(m.get("say", k) for k, m in self.modules.items()) + ".",
+            "choose": "Say " + self._choices() + ".",
             "capture": "Say photo, or press capture. Hold capture or say done when finished. Say scratch that to drop the last one.",
             "describe": "Just talk. Say done, or stop talking for a few seconds, when finished.",
             "working": "Say status, or cancel.",

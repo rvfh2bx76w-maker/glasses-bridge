@@ -62,6 +62,7 @@ class Bridge:
         self.book = jobs.JobBook(DATA / "jobs", publish=self._publish, titles=titles)
         self.c.observe = self.book.observe
         self.c.on_read_screen = self.read_screen
+        self.c.session.on_external = self._external   # "read the screen" said after a wake
         self.c.welcome = self.welcome
         if os.environ.get("GB_FAST"):       # tests only: shorter waits
             st = self.c.session.s
@@ -75,6 +76,10 @@ class Bridge:
     def _publish(self, job):
         if self.loop and self.c.writer is not None:
             self.loop.create_task(self.c.send("job", job))
+
+    def _external(self, name):
+        if name == "read-screen":
+            asyncio.get_running_loop().create_task(self.read_screen())
 
     def welcome(self):
         mods = [{"id": k, "title": v.get("title", k), "ready": bool(v.get("endpoint"))}

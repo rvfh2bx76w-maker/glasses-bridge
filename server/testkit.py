@@ -263,7 +263,11 @@ class Service:
         (self.dir / "models.json").write_text(json.dumps(models))
         self.env = {**os.environ, "GB_DATA": str(self.dir / "data"), "GB_CONFIG": str(self.dir / "config.json"),
                     "GB_MODULES": str(self.dir / "modules.json"), "GB_MODELS": str(self.dir / "models.json"),
-                    "GB_FAST": "1", "PYTHONUNBUFFERED": "1"}
+                    "GB_FAST": "1", "PYTHONUNBUFFERED": "1",
+                    # Linux glibc keeps one malloc arena per thread and rarely gives pages back, so RSS
+                    # creeps with no Python leak (tracemalloc shows flat). Two arenas make the soak
+                    # measure real leaks. Windows (EVO-X1) uses a different allocator.
+                    "MALLOC_ARENA_MAX": "2"}
         self.proc = None
 
     def start(self, timeout=15):

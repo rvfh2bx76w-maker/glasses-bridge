@@ -72,7 +72,7 @@ the stacked picture. The models are set per module in `server/models.json`
 fallback; on real monitors it gave mostly garbage. If no new frames arrive after
 the tap, the receiver uses the last second of video it already had.
 
-Trigger it with **Read screen** in the app (0.2.0+) or on the page at `/`.
+Trigger it hands-free: double-tap the glasses touchpad and say "read the screen" (also "read this", "what does it say"), or tell Siri "Read the screen with Glasses Bridge". The **Read screen** button in the app and on the page at `/` do the same.
 Hold your head still for the 2 seconds. Results: the page (text + stacked
 picture), `/screen/status.json`, `/screen/stack.png`, `/screen/text.txt`, the app,
 and `data/sessions/<time>/screens/<id>/`. Needs numpy and Pillow in the

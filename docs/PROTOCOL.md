@@ -48,7 +48,7 @@ Extra messages on `/control`:
 |---|---|---|
 | welcome | server | reply to hello: server_version, modules [{id, title, ready}], features |
 | job | server | one job as in `/jobs.json`, sent on every change |
-| cmd `read-screen` | phone | Read screen hands-free: the server asks for video (`stream {on:true}`), says "Hold still.", reads and speaks the result |
+| cmd `read-screen` | phone | Read screen hands-free: the server asks for video (`stream {on:true}`), says "Hold still.", reads and speaks the result. Saying "read the screen" after a wake does the same |
 
 `screen.result` gains `spoken: true` when the server already said it in the glasses, so the
 app does not say it twice. A capture always answers within its length plus a second,

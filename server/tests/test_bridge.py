@@ -273,3 +273,27 @@ def test_retention_removes_old_sessions(tmp_path):
         assert not old.exists()
     finally:
         s.stop(); stub.stop()
+
+
+@needs_ffmpeg
+def test_read_screen_by_voice_after_wake(svc, clip):
+    """Hands-free: double-press to wake, say "read the screen", hear the text back."""
+    async def go():
+        c = await Link.open(svc.port, "/control", LOGIN)
+        await c.send("hello", {"app": "test", "capabilities": {}})
+        g = await Link.open(svc.port, "/glasses", LOGIN)
+        await g.send("hello", {"app": "test", "video": {"fps": 15}})
+        streamer = asyncio.get_running_loop().create_task(testkit.stream_clip(g, clip, loop_for=8))
+        seen = []
+        await c.send("input", {"kind": "capture", "press": "doublePress"})
+        ready = await seek(c, lambda m: m["type"] == "say" and m["payload"]["text"].startswith("Ready"), 10, seen)
+        assert "read the screen" in ready["payload"]["text"]
+        await asyncio.sleep(1.0)
+        await c.send("speech", {"text": "Read the screen, please.", "final": True})
+        say = await seek(c, lambda m: m["type"] == "say" and "screen says" in m["payload"]["text"], 60, seen)
+        assert "HELLO GLASSES 42" in say["payload"]["text"]
+        states = [m["payload"]["phase"] for m in seen if m["type"] == "state"]
+        assert states and states[-1] == "idle"
+        streamer.cancel()
+        await g.close(); await c.close()
+    run(go())
