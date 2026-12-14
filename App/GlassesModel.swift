@@ -13,6 +13,9 @@ final class GlassesModel: ObservableObject {
     @Published var registration = "Unknown"
     @Published var isRegistered = false
     @Published var deviceCount = 0
+    @Published var glassesReady = false
+    @Published var deviceDetail = "none seen"
+    @Published var needsFirmwareUpdate = false
     @Published var sessionState = "none"
     @Published var streamState = "stopped"
     @Published var streamRunning = false
@@ -31,6 +34,13 @@ final class GlassesModel: ObservableObject {
     private var ticker: Task<Void, Never>?
     private let counter = FrameCounter()
     private let socket = BridgeSocket()
+    /// One selector for the app's life. A selector made at the moment of the tap
+    /// has not heard about the glasses yet and makes createSession throw
+    /// noEligibleDevice, so this one is made at launch and kept.
+    private var selector: AutoDeviceSelector?
+    private var serverURL: URL?
+    private var serverToken = ""
+    private var reconnectTask: Task<Void, Never>?
 
     private let sessionStartTimeout: UInt64 = 15
 
@@ -39,8 +49,15 @@ final class GlassesModel: ObservableObject {
     func start() {
         guard watchers.isEmpty else { return }
         socket.onState = { [weak self] state in
-            Task { @MainActor in self?.socketState = state }
+            Task { @MainActor in self?.socketChanged(state) }
         }
+        let sel = AutoDeviceSelector(wearables: Wearables.shared)
+        selector = sel
+        watchers.append(Task { [weak self] in
+            for await id in sel.activeDeviceStream() {
+                self?.glassesReady = (id != nil)
+            }
+        })
         watchers.append(Task { [weak self] in
             for await state in Wearables.shared.registrationStateStream() {
                 guard let self else { return }
@@ -50,7 +67,9 @@ final class GlassesModel: ObservableObject {
         })
         watchers.append(Task { [weak self] in
             for await devices in Wearables.shared.devicesStream() {
-                self?.deviceCount = devices.count
+                guard let self else { return }
+                self.deviceCount = devices.count
+                self.describeDevices(devices)
             }
         })
     }
@@ -67,13 +86,55 @@ final class GlassesModel: ObservableObject {
         }
     }
 
+    private func describeDevices(_ ids: [DeviceIdentifier]) {
+        var lines: [String] = []
+        var update = false
+        for id in ids {
+            guard let d = Wearables.shared.deviceForIdentifier(id) else { continue }
+            let compat = d.compatibility()
+            if compat == .deviceUpdateRequired { update = true }
+            lines.append("\(d.nameOrId()): link \(d.linkState), \(compat)")
+        }
+        deviceDetail = lines.isEmpty ? "none seen" : lines.joined(separator: "\n")
+        needsFirmwareUpdate = update
+    }
+
+    func openFirmwareUpdate() {
+        Task {
+            do { try await Wearables.shared.openFirmwareUpdate() }
+            catch { lastError = "Could not open the update in Meta AI: \(error)" }
+        }
+    }
+
+    /// Waits up to `seconds` for the selector to pick a pair of glasses.
+    private func waitForGlasses(seconds: UInt64) async -> Bool {
+        guard let sel = selector else { return false }
+        if sel.activeDevice != nil { return true }
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for await id in sel.activeDeviceStream() where id != nil { return true }
+                return false
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+    }
+
     // MARK: Session
 
     private func ensureSession() async throws -> DeviceSession {
         if let s = session, s.state == .stopped { session = nil }
         if session == nil {
-            let s = try Wearables.shared.createSession(
-                deviceSelector: AutoDeviceSelector(wearables: Wearables.shared))
+            if selector == nil { start() }
+            guard await waitForGlasses(seconds: 10), let sel = selector else {
+                throw BridgeError.noGlasses
+            }
+            let s = try Wearables.shared.createSession(deviceSelector: sel)
             session = s
             watchers.append(Task { [weak self] in
                 for await state in s.stateStream() {
@@ -214,19 +275,48 @@ final class GlassesModel: ObservableObject {
 
     func connectServer(url: String, token: String) {
         guard let u = URL(string: url) else { return }
+        serverURL = u
+        serverToken = token
+        reconnectTask?.cancel()
         socket.connect(url: u, token: token)
     }
 
-    func disconnectServer() { socket.disconnect() }
+    func disconnectServer() {
+        serverURL = nil
+        reconnectTask?.cancel()
+        socket.disconnect()
+    }
+
+    /// The link drops whenever iOS pauses the app, for example while Meta AI asks
+    /// for camera access. Reconnect on our own until the user taps Disconnect.
+    private func socketChanged(_ state: String) {
+        socketState = state
+        guard state == "dropped" || state == "failed", serverURL != nil else { return }
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, let self, let u = self.serverURL else { return }
+            self.socketState = "reconnecting"
+            self.socket.connect(url: u, token: self.serverToken)
+        }
+    }
+
+    /// Called when the app comes back to the front.
+    func appBecameActive() {
+        if let u = serverURL, socketState != "connected", socketState != "connecting" {
+            socket.connect(url: u, token: serverToken)
+        }
+    }
 }
 
 enum BridgeError: LocalizedError {
-    case noSession, sessionDidNotStart, noCamera
+    case noSession, sessionDidNotStart, noCamera, noGlasses
     var errorDescription: String? {
         switch self {
         case .noSession: return "No glasses session. Put the glasses on and open the hinges."
         case .sessionDidNotStart: return "The glasses did not start a session in time. Try again."
         case .noCamera: return "These glasses did not offer a camera to this app."
+        case .noGlasses: return "No glasses ready. Put them on, open the hinges, check Meta AI shows them connected, then try again."
         }
     }
 }

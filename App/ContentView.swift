@@ -11,6 +11,11 @@ struct ContentView: View {
                 Section("Glasses") {
                     row("Registration", glasses.registration)
                     row("Glasses seen", "\(glasses.deviceCount)")
+                    row("Ready to stream", glasses.glassesReady ? "yes" : "no")
+                    Text(glasses.deviceDetail).font(.footnote).foregroundStyle(.secondary)
+                    if glasses.needsFirmwareUpdate {
+                        Button("Update glasses in Meta AI") { glasses.openFirmwareUpdate() }
+                    }
                     row("Session", glasses.sessionState)
                     row("Stream", glasses.streamState)
                     if !glasses.isRegistered {

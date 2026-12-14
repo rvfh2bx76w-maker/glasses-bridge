@@ -4,6 +4,7 @@ import MWDATCore
 @main
 struct GlassesBridgeApp: App {
     @StateObject private var glasses = GlassesModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         // Configure the Meta toolkit once, before anything else touches it.
@@ -16,6 +17,9 @@ struct GlassesBridgeApp: App {
             ContentView()
                 .environmentObject(glasses)
                 .onAppear { glasses.start() }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { glasses.appBecameActive() }
+                }
                 .onOpenURL { url in
                     // Meta AI sends you back here after you approve the app.
                     Task { _ = try? await Wearables.shared.handleUrl(url) }
