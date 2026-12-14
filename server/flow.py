@@ -12,6 +12,7 @@ The conductor owns I/O: it sends self.out, runs self.calls off the event loop an
 Nothing here posts, pays or messages anyone: a "go" is only passed on after a spoken yes.
 """
 import time
+import uuid
 import intents
 
 LISTEN_OFF, LISTEN_CMD, LISTEN_DICTATE = "off", "command", "dictation"
@@ -52,6 +53,7 @@ class Session:
         self.consumed_seq = None
         self.pending_edit = None
         self.retake = False         # capturing replacement photos for an open job
+        self.submit_id = None       # one id per item, so a retry after a dropped link never makes a second job
 
     def mod(self):
         return self.modules.get(self.module or "", {})
@@ -239,7 +241,7 @@ class Session:
             self.say(f"That didn't work: {detail}. Say retry, or cancel.")
             self.phase = "failed"
             self.listen(LISTEN_CMD)
-        elif kind == "decision" and self.pending_edit == "stop":
+        elif kind == "decision" and self.pending_edit == "stop" and status not in ("printing", "done"):
             self.chime("end")
             stop_say = self.mod().get("stop_say", "Stopped. Nothing was posted.")
             self.say(stop_say)
@@ -569,7 +571,9 @@ class Session:
 
     def _submit(self):
         m = self.mod()
-        payload = {"photos": list(self.photos), "transcript": " ".join(self.text_parts).strip()}
+        self.submit_id = self.submit_id or f"gb-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        payload = {"photos": list(self.photos), "transcript": " ".join(self.text_parts).strip(),
+                   "job_id": self.submit_id}
         self.calls.append(("submit", self.module, payload))
         self.phase = "working"
         self.work_started, self.beats = self.clock(), 0
