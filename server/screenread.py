@@ -230,6 +230,21 @@ def _warp_chunk(frames, ref, scale, sigma, tiles=None):
     return acc, used, lost
 
 
+def release_memory():
+    """Hand freed buffers back to the system after a capture.
+
+    Stacking briefly holds a few hundred MB across worker threads. On Linux
+    glibc keeps those pages per thread, so the service would sit at its
+    high-water mark between captures; malloc_trim gives them back. Elsewhere
+    this does nothing.
+    """
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def workers():
     """Threads for stacking. Pillow's warp and numpy's FFT let go of the GIL,
     so frames line up in parallel; each worker keeps its own sum (~20 MB)."""
@@ -299,6 +314,13 @@ def process(ff, src, out, first, count, tess=None, scale=2, single_too=True, vis
 
     Returns a dict with the files made, the frame counts, timings and OCR text.
     """
+    try:
+        return _process(ff, src, out, first, count, tess, scale, single_too, vision)
+    finally:
+        release_memory()
+
+
+def _process(ff, src, out, first, count, tess, scale, single_too, vision):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
