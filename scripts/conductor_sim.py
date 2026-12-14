@@ -32,6 +32,7 @@ async def main():
     ap.add_argument("--say", required=True)
     ap.add_argument("--decision", choices=["stop", "go"], default="stop")
     ap.add_argument("--by", choices=["voice", "buttons"], default="buttons")
+    ap.add_argument("--retake", default="", help="folder of JPEGs to send after saying 'retake' at the readback")
     ap.add_argument("--wait", type=int, default=900, help="seconds to wait for the readback")
     a = ap.parse_args()
 
@@ -105,16 +106,19 @@ async def main():
     await until(lambda: state.get("phase") == "capture", 5, "capture step")
 
     # 2. Photos, as the glasses send them.
-    jpgs = sorted(p for p in Path(a.photos).iterdir() if p.suffix.lower() in (".jpg", ".jpeg"))[:8]
-    if len(jpgs) < 3:
-        sys.exit("need at least 3 JPEGs in --photos")
-    for p in jpgs:
-        hdr = bytes([3, 1]) + int(time.time() * 1e6).to_bytes(8, "big")
-        w.write(wsproto.client_frame(0x2, hdr + p.read_bytes()))
-        await w.drain()
-        show(">>", "photo", {"file": p.name})
-        await asyncio.sleep(0.4)
-    await until(lambda: state.get("photos") == len(jpgs), 5, "photo count")
+    async def send_photos(folder):
+        jpgs = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() in (".jpg", ".jpeg"))[:8]
+        if len(jpgs) < 3:
+            sys.exit(f"need at least 3 JPEGs in {folder}")
+        for p in jpgs:
+            hdr = bytes([3, 1]) + int(time.time() * 1e6).to_bytes(8, "big")
+            w.write(wsproto.client_frame(0x2, hdr + p.read_bytes()))
+            await w.drain()
+            show(">>", "photo", {"file": p.name})
+            await asyncio.sleep(0.4)
+        await until(lambda: state.get("photos") == len(jpgs), 5, "photo count")
+
+    await send_photos(a.photos)
 
     # 3. End of photos.
     if a.by == "buttons":
@@ -130,6 +134,18 @@ async def main():
     if state.get("phase") == "failed":
         sys.exit("FAILED: the module reported a problem")
     await asyncio.sleep(1)
+
+    # 4b. Optional retake: new photos for the same job, no new description.
+    if a.retake:
+        await speak("retake")
+        await until(lambda: state.get("phase") == "capture", 5, "capture step for retake")
+        await send_photos(a.retake)
+        await speak("done")
+        await until(lambda: state.get("phase") in ("working", "sending", "readback", "failed"), 10, "retake sent")
+        await until(lambda: state.get("phase") in ("readback", "failed"), a.wait, "readback after retake")
+        if state.get("phase") == "failed":
+            sys.exit("FAILED: the module reported a problem after the retake")
+        await asyncio.sleep(1)
 
     # 5. A safe decision.
     if a.decision == "stop":
