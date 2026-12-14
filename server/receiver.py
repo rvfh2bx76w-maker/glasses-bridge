@@ -31,12 +31,18 @@ and runs Tesseract OCR. Results go to the session's screens/ folder, the page,
 import asyncio, base64, hashlib, html, json, os, queue, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-CONFIG = json.loads((ROOT / "server" / "config.json").read_text(encoding="utf-8"))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import logutil, wsproto  # noqa: E402
+
+ROOT = HERE.parent
+DATA_ROOT = logutil.data_dir()
+CONFIG_PATH = Path(os.environ.get("GB_CONFIG") or (HERE / "config.json"))
+CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 HOST = CONFIG.get("host", "127.0.0.1")
 PORT = int(CONFIG.get("port", 8796))
 ALLOWED = {s.lower() for s in CONFIG.get("allowed_logins", [])}
-DATA = ROOT / "data" / "sessions"
+DATA = DATA_ROOT / "sessions"
 DATA.mkdir(parents=True, exist_ok=True)
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 START = b"\x00\x00\x00\x01"
@@ -49,10 +55,22 @@ state = {"connected": False, "session": None, "hello": None, "stats": None,
 
 
 def log(msg):
-    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
-    print(line, flush=True)
-    with open(ROOT / "data" / "receiver.log", "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    logutil.log("media", msg)
+
+
+# Hooks the bridge service sets so media events reach the control link and the job book.
+# Called on the event loop thread: screen_started(cap_id, source), screen_result(cap_id, payload, folder),
+# phone(connected: bool)
+HOOKS = {"screen_started": None, "screen_result": None, "phone": None}
+
+
+def _hook(name, *args):
+    fn = HOOKS.get(name)
+    if fn:
+        try:
+            fn(*args)
+        except Exception as e:
+            log(f"hook {name} failed: {e!r}")
 
 
 def annexb(length_prefixed: bytes) -> bytes:
@@ -152,9 +170,22 @@ class LiveDecoder:
             self.proc.kill()
 
 
+def unique_dir(base: Path, name: str) -> Path:
+    """Make a new folder; a second link in the same second gets name-2, name-3 ..."""
+    base.mkdir(parents=True, exist_ok=True)
+    for n in range(1, 1000):
+        d = base / (name if n == 1 else f"{name}-{n}")
+        try:
+            d.mkdir()
+            return d
+        except FileExistsError:
+            continue
+    raise RuntimeError("no free session folder")
+
+
 class Session:
     def __init__(self, peer):
-        self.dir = DATA / time.strftime("%Y%m%d-%H%M%S")
+        self.dir = unique_dir(DATA, time.strftime("%Y%m%d-%H%M%S"))
         (self.dir / "photos").mkdir(parents=True, exist_ok=True)
         self.video = open(self.dir / "video.h265", "wb")
         self.events = open(self.dir / "events.jsonl", "a", encoding="utf-8")
@@ -166,6 +197,11 @@ class Session:
         self.writer = None
         self.live = None
         self.live_failed = False
+        self.frames = 0
+        self.photos = 0
+        self.screens = 0
+        self.last_frame = None   # time.time() of the newest video frame
+        self.fps = 15
         self.event({"type": "open", "peer": peer})
 
     def to_live(self, data: bytes, keyframe: bool):
@@ -217,11 +253,14 @@ class Session:
                     self.finish_capture()
             state["frames"] += 1
             state["bytes"] += len(payload)
+            self.frames += 1
+            self.last_frame = time.time()
         elif kind == 3:
             state["photos"] += 1
+            self.photos += 1
             p = self.dir / "photos" / f"{time.strftime('%H%M%S')}-{state['photos']}.jpg"
             p.write_bytes(payload)
-            shutil.copyfile(p, ROOT / "data" / "latest.jpg")
+            shutil.copyfile(p, DATA_ROOT / "latest.jpg")
             self.event({"type": "photo", "file": p.name, "bytes": len(payload)})
 
     def start_capture(self, seconds=None, source="page"):
@@ -232,7 +271,7 @@ class Session:
             return False, "No video yet. Start video in the app first."
         seconds = float(seconds or CONFIG.get("screen_seconds", 2.0))
         seconds = max(0.5, min(seconds, 8.0))
-        cid = time.strftime("%H%M%S")
+        cid = time.strftime("%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
         # decode from the newest keyframe, skip the frames from before the trigger
         self.cap = {"id": cid, "skip": len(self.gop), "aus": list(self.gop),
                     "until": time.time() + seconds, "source": source}
@@ -240,7 +279,33 @@ class Session:
                       folder=None, started=time.time())
         self.event({"type": "screen.capture", "id": cid, "seconds": seconds, "source": source})
         log(f"screen capture {cid} started from {source} ({seconds:.1f} s)")
+        self.screens += 1
+        if self.loop is not None:
+            # Finish on time even if the stream pauses and no more frames arrive.
+            self.loop.call_later(seconds + 1.0, self._capture_deadline, cid)
+        _hook("screen_started", cid, source)
         return True, cid
+
+    def _capture_deadline(self, cid):
+        if self.cap is not None and self.cap["id"] == cid:
+            log(f"screen capture {cid}: stream paused, finishing with what came in")
+            self.finish_capture()
+
+    async def capture_when_ready(self, seconds, source, wait=8.0):
+        """Start a capture; if video isn't running yet, ask for it and wait for a keyframe."""
+        if not (self.params and self.gop):
+            _hook("need_video")
+            end = time.time() + wait
+            while time.time() < end and not (self.params and self.gop):
+                await asyncio.sleep(0.1)
+        ok_, info = self.start_capture(seconds, source)
+        if not ok_:
+            if not (self.params and self.gop):
+                info = "The glasses video didn't start, so I couldn't read the screen."
+            payload = {"state": "failed", "text": "", "error": info}
+            _hook("screen_result", None, payload, None)
+            self.reply_phone("screen.result", payload)
+        return ok_, info
 
     def finish_capture(self):
         cap, self.cap = self.cap, None
@@ -272,7 +337,7 @@ class Session:
             res = screenread.process(ff, folder / "clip.h265", folder, first, count, tess)
             for name in ("stack.png", "single.png", "text.txt"):
                 if (folder / name).exists():
-                    shutil.copyfile(folder / name, ROOT / "data" / f"screen_{name}")
+                    shutil.copyfile(folder / name, DATA_ROOT / f"screen_{name}")
             SCREEN.update(state="done", text=res.get("text"), result=res,
                           error=None if res.get("text") is not None else res.get("ocr_error"))
             log(f"screen capture {cap['id']}: {res['aligned']}/{res['frames']} frames lined up, "
@@ -284,16 +349,28 @@ class Session:
             log(f"screen capture {cap['id']} failed: {e!r}")
         self.event({"type": "screen.result", "id": cap["id"], "state": SCREEN["state"],
                     "chars": len(SCREEN.get("text") or ""), "error": SCREEN["error"]})
-        self.reply_phone("screen.result", {"id": cap["id"], "state": SCREEN["state"],
-                                           "text": SCREEN.get("text") or "", "error": SCREEN["error"]})
+        payload = {"id": cap["id"], "state": SCREEN["state"], "text": SCREEN.get("text") or "",
+                   "error": SCREEN["error"]}
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            def deliver():
+                _hook("screen_result", cap["id"], payload, folder)
+                self.reply_phone("screen.result", payload)
+            try:
+                loop.call_soon_threadsafe(deliver)
+            except RuntimeError:
+                pass
+        else:
+            _hook("screen_result", cap["id"], payload, folder)
 
     def reply_phone(self, typ, payload):
         if not (self.loop and self.writer):
             return
         msg = json.dumps({"v": 1, "type": typ, "id": f"srv-{time.time():.3f}", "ts": time.time(),
                           "payload": payload}).encode()
+        w = self.writer
         try:
-            self.loop.call_soon_threadsafe(self.writer.write, frame(0x1, msg))
+            self.loop.call_soon_threadsafe(lambda: None if w.is_closing() else w.write(frame(0x1, msg)))
         except RuntimeError:
             pass  # phone already gone
 
@@ -303,12 +380,15 @@ class Session:
         if self.live:
             self.live.close()
         self.video.close()
-        self.event({"type": "close", "frames": state["frames"]})
+        self.event({"type": "close", "frames": self.frames})
         self.events.close()
+        if self.frames == 0 and self.photos == 0 and self.screens == 0:
+            shutil.rmtree(self.dir, ignore_errors=True)   # a link that never carried anything
+            return
         src = self.dir / "video.h265"
         ff = find_ffmpeg()
         if ff and src.stat().st_size > 0:
-            fps = str((state.get("hello") or {}).get("video", {}).get("fps", 15))
+            fps = str(self.fps)
             try:
                 mp4 = self.dir / "video.mp4"
                 r = subprocess.run([ff, "-y", "-loglevel", "error", "-r", fps, "-i", str(src),
@@ -480,14 +560,24 @@ async def mjpeg(writer):
 
 
 async def handle(reader, writer):
-    peer = writer.get_extra_info("peername")
+    """Standalone entry (old receiver task). The bridge service calls route() instead."""
     try:
         method, path, headers = await read_request(reader)
-        ok, login = allowed(headers)
-        if not ok:
-            log(f"refused {path} from login={login or '(none)'}")
-            http(writer, "403 Forbidden", "text/plain", b"Not allowed.\n")
-            return
+    except Exception:
+        writer.close()
+        return
+    ok, login = allowed(headers)
+    if not ok:
+        log(f"refused {path} from login={login or '(none)'}")
+        http(writer, "403 Forbidden", "text/plain", b"Not allowed.\n")
+        await writer.drain()
+        writer.close()
+        return
+    await route(reader, writer, method, path, headers, login)
+
+
+async def route(reader, writer, method, path, headers, login):
+    try:
         if path.split("?")[0] == "/glasses" and headers.get("upgrade", "").lower() == "websocket":
             await websocket(reader, writer, headers, login)
             return
@@ -499,8 +589,8 @@ async def handle(reader, writer):
             await mjpeg(writer)
         elif route == "/live.jpg" and LiveDecoder.latest:
             http(writer, "200 OK", "image/jpeg", LiveDecoder.latest)
-        elif route == "/latest.jpg" and (ROOT / "data" / "latest.jpg").exists():
-            http(writer, "200 OK", "image/jpeg", (ROOT / "data" / "latest.jpg").read_bytes())
+        elif route == "/latest.jpg" and (DATA_ROOT / "latest.jpg").exists():
+            http(writer, "200 OK", "image/jpeg", (DATA_ROOT / "latest.jpg").read_bytes())
         elif route == "/screen/capture" and method in ("POST", "GET"):
             sess = current["sess"]
             if sess is None:
@@ -518,10 +608,10 @@ async def handle(reader, writer):
         elif route == "/screen/status.json":
             http(writer, "200 OK", "application/json", json.dumps(SCREEN, default=str).encode())
         elif route in ("/screen/stack.png", "/screen/single.png", "/screen/text.txt") and \
-                (ROOT / "data" / ("screen_" + route.rsplit("/", 1)[1])).exists():
+                (DATA_ROOT / ("screen_" + route.rsplit("/", 1)[1])).exists():
             name = route.rsplit("/", 1)[1]
             ctype = "text/plain; charset=utf-8" if name.endswith(".txt") else "image/png"
-            http(writer, "200 OK", ctype, (ROOT / "data" / ("screen_" + name)).read_bytes())
+            http(writer, "200 OK", ctype, (DATA_ROOT / ("screen_" + name)).read_bytes())
         elif route in ("/", "/index.html"):
             http(writer, "200 OK", "text/html; charset=utf-8", status_page())
         else:
@@ -551,6 +641,7 @@ async def websocket(reader, writer, headers, login):
     state.update(connected=True, session=sess.dir.name, frames=0, bytes=0, photos=0,
                  since=time.time(), stats=None, hello=None)
     log(f"phone connected ({login}) -> {sess.dir.name}")
+    _hook("phone", True)
     try:
         while True:
             op, data = await read_frame(reader)
@@ -569,12 +660,15 @@ async def websocket(reader, writer, headers, login):
                 t = msg.get("type")
                 if t == "hello":
                     state["hello"] = msg.get("payload")
+                    try:
+                        sess.fps = int(((msg.get("payload") or {}).get("video") or {}).get("fps", 15))
+                    except (TypeError, ValueError):
+                        pass
                 elif t == "stats":
                     state["stats"] = msg.get("payload")
                 elif t == "screen.capture":
-                    ok_, info = sess.start_capture((msg.get("payload") or {}).get("seconds"), "phone")
-                    if not ok_:
-                        sess.reply_phone("screen.result", {"state": "failed", "text": "", "error": info})
+                    asyncio.get_running_loop().create_task(
+                        sess.capture_when_ready((msg.get("payload") or {}).get("seconds"), "phone"))
                 sess.event({"type": t, "payload": msg.get("payload")})
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
@@ -583,7 +677,8 @@ async def websocket(reader, writer, headers, login):
         if current["sess"] is sess:
             current["sess"] = None
         sess.writer = None
-        log(f"phone disconnected: {state['frames']} frames, {state['photos']} photos")
+        log(f"phone disconnected: {sess.frames} frames, {sess.photos} photos")
+        _hook("phone", False)
         await asyncio.get_running_loop().run_in_executor(None, sess.close)
 
 

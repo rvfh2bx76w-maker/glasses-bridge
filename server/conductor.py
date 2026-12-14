@@ -24,10 +24,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import wsproto, flow, router  # noqa: E402
+import wsproto, flow, router, logutil  # noqa: E402
 
 ROOT = HERE.parent
-DATA = ROOT / "data" / "conductor"
+DATA = logutil.data_dir() / "conductor"
 DATA.mkdir(parents=True, exist_ok=True)
 
 
@@ -37,7 +37,8 @@ def load_json(name, default):
 
 
 CONF = load_json("conductor.json", {})
-RECEIVER_CONF = load_json("config.json", {})
+_cfg = Path(os.environ.get("GB_CONFIG") or (HERE / "config.json"))
+RECEIVER_CONF = json.loads(_cfg.read_text(encoding="utf-8")) if _cfg.exists() else {}
 HOST = CONF.get("host", "127.0.0.1")
 PORT = int(os.environ.get("GB_CONDUCTOR_PORT", CONF.get("port", 8797)))
 ALLOWED = {s.lower() for s in CONF.get("allowed_logins", RECEIVER_CONF.get("allowed_logins", []))}
@@ -45,7 +46,8 @@ NTFY = CONF.get("ntfy") or {}          # {"url": "http://127.0.0.1:8781", "topic
 
 
 def modules():
-    m = load_json("modules.json", {})
+    mp = os.environ.get("GB_MODULES")
+    m = json.loads(Path(mp).read_text(encoding="utf-8")) if mp else load_json("modules.json", {})
     m.pop("_doc", None)
     over = CONF.get("module_endpoints", {})       # local override, e.g. a test stub
     for k, v in over.items():
@@ -55,10 +57,7 @@ def modules():
 
 
 def log(msg):
-    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
-    print(line, flush=True)
-    with open(ROOT / "data" / "conductor.log", "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    logutil.log("control", msg)
 
 
 def envelope(type_, payload):
@@ -74,6 +73,9 @@ class Conductor:
         self.history = []            # last 50 messages both ways, for the status page
         self.lock = asyncio.Lock()
         self.greeted = False
+        self.observe = None          # bridge: fn(direction, type, payload) for the job book
+        self.on_read_screen = None   # bridge: async fn() started by cmd read-screen
+        self.welcome = None          # bridge: fn() -> payload for the welcome message
 
     # ---------------------------------------------------------------- outbound
     async def dispatch(self):
@@ -100,6 +102,11 @@ class Conductor:
         brief = {k: v for k, v in payload.items() if k not in ("data_b64",)} if isinstance(payload, dict) else payload
         self.history.append({"t": time.strftime("%H:%M:%S"), "dir": direction, "type": type_, "p": brief})
         del self.history[:-60]
+        if self.observe:
+            try:
+                self.observe(direction, type_, payload)
+            except Exception as e:
+                log(f"job book failed: {e!r}")
 
     # ---------------------------------------------------------------- module calls
     async def run_call(self, kind, module, payload):
@@ -143,6 +150,11 @@ class Conductor:
         ok, reply = await loop.run_in_executor(None, post, mod.get("endpoint"), msg_type, body)
         log(f"{module} <- {reply.get('type') if ok else 'error'} "
             f"{(reply.get('payload') or {}).get('status') if ok else reply.get('error')}")
+        if self.observe:
+            try:
+                self.observe("in", "module.reply", {"ok": ok, "reply": reply, "kind": kind})
+            except Exception as e:
+                log(f"job book failed: {e!r}")
         async with self.lock:
             self.session.on_job_result(kind, ok, reply)
             await self.dispatch()
@@ -157,6 +169,12 @@ class Conductor:
         self.note("in", t, p)
         s = self.session
         async with self.lock:
+            if t == "hello" and self.welcome:
+                await self.send("welcome", self.welcome())
+            if t == "cmd" and str(p.get("name", "")).replace("_", "-") in ("read-screen", "readscreen") \
+                    and self.on_read_screen:
+                asyncio.get_running_loop().create_task(self.on_read_screen())
+                return
             if t == "hello":
                 self.phone = p
                 if self.greeted:
@@ -179,6 +197,11 @@ class Conductor:
             return
         async with self.lock:
             took = self.session.on_photo(data[10:])
+            if took and self.observe:
+                try:
+                    self.observe("in", "photo.jpeg", data[10:])
+                except Exception as e:
+                    log(f"job book failed: {e!r}")
             self.note("in", "photo", {"bytes": len(data) - 10, "used": took})
             await self.dispatch()
 
@@ -190,6 +213,17 @@ class Conductor:
                 await self.dispatch()
 
     # ---------------------------------------------------------------- server
+    async def route(self, reader, writer, method, path, headers, login):
+        """Called by the bridge service for /control, /control/status.json and /conductor."""
+        p = path.split("?")[0]
+        if p == "/control" and headers.get("upgrade", "").lower() == "websocket":
+            return await self.control(reader, writer, headers)
+        if p == "/control/status.json":
+            return await http(writer, 200, "application/json", json.dumps(self.status(), default=str))
+        if p == "/conductor":
+            return await http(writer, 200, "text/html; charset=utf-8", PAGE)
+        return await http(writer, 404, "text/plain", "not found")
+
     async def handle(self, reader, writer):
         req = await wsproto.read_request(reader)
         if not req:
@@ -298,7 +332,7 @@ PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=
 <title>Glasses conductor</title><style>body{font:15px system-ui;margin:16px;background:#111;color:#eee}
 td{padding:2px 8px;vertical-align:top}.in{color:#8cf}.out{color:#fc8}</style>
 <h2>Glasses conductor</h2><div id=s></div><table id=h></table><script>
-async function r(){const j=await (await fetch('status.json')).json();
+async function r(){const j=await (await fetch('/control/status.json')).json();
 s.textContent=`phone ${j.phone?'connected':'not connected'} | phase ${j.phase} | module ${j.module||'-'} | photos ${j.photos} | job ${j.job_id||'-'}`;
 h.innerHTML=j.history.slice().reverse().map(e=>`<tr class=${e.dir}><td>${e.t}<td>${e.dir}<td>${e.type}<td>${JSON.stringify(e.p).slice(0,220).replace(/</g,'&lt;')}`).join('')}
 r();setInterval(r,1500)</script>"""

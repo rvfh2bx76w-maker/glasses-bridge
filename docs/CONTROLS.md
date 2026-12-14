@@ -52,9 +52,5 @@ adding an OpenRouter entry (key name OPENROUTER_API_KEY in the vault). No restar
 ## One-time setup
 1. Wearables Developer Center: turn on Inputs, Speech and Voice Invocations for the app
    (they are experimental in DAT 1.1.1).
-2. On EVO-X1, publish the conductor on the tailnet only (run it yourself, once):
-   ```
-   & "C:\Program Files\Tailscale\tailscale.exe" serve --bg --https=8797 http://127.0.0.1:8797
-   ```
-3. In the app, Controls section: Connect controls
-   (`wss://evo-x1.taild0def2.ts.net:8797/control`).
+2. Nothing to publish: the controls share port 8796 with the video link. The app
+   connects to `wss://evo-x1.taild0def2.ts.net:8796/control` by itself.

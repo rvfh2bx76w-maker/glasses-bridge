@@ -1,0 +1,57 @@
+import jobs
+
+
+def st(phase, module="list-it", **kw):
+    return {"phase": phase, "module": module if phase != "idle" else None, "photos": 0, **kw}
+
+
+def test_list_it_job_life(tmp_path):
+    sent = []
+    b = jobs.JobBook(tmp_path, publish=sent.append, titles={"list-it": "List it"})
+    b.observe("out", "state", st("choose", module=None))
+    assert b.list() == []                       # nothing chosen yet, no job
+    b.observe("out", "state", st("capture"))
+    b.observe("in", "photo.jpeg", b"\xff\xd8jpeg")
+    b.observe("out", "state", st("describe", photos=1))
+    b.observe("in", "speech", {"text": "blue mug", "final": True})
+    b.observe("out", "state", st("readback", job_id="J1", question="Go?"))
+    b.observe("out", "say", {"text": "Blue mug, 12 dollars."})
+    b.observe("in", "module.reply", {"ok": True, "kind": "decision",
+                                     "reply": {"type": "job.status",
+                                               "payload": {"status": "ready", "detail": "Ready to post."}}})
+    b.observe("out", "state", st("idle"))
+    [j] = b.list()
+    assert j["status"] == "done" and j["title"] == "List it"
+    kinds = [s["kind"] for s in j["steps"]]
+    assert "photo" in kinds and "heard" in kinds and "readback" in kinds
+    assert b.file(j["id"], "photo-1.jpg").read_bytes().startswith(b"\xff\xd8")
+    assert b.file(j["id"], "job.json") is None and b.file(j["id"], "../x") is None
+    assert sent and sent[-1]["status"] == "done"
+
+
+def test_parked_job_is_reused(tmp_path):
+    b = jobs.JobBook(tmp_path)
+    b.observe("out", "state", st("readback", job_id="J1"))
+    b.observe("out", "state", st("idle", parked=True))
+    assert b.list()[0]["status"] == "waiting"
+    b.observe("out", "state", st("readback", job_id="J1"))
+    assert len(b.list()) == 1
+
+
+def test_restart_marks_running_jobs_stopped(tmp_path):
+    b = jobs.JobBook(tmp_path)
+    b.observe("out", "state", st("working"))
+    again = jobs.JobBook(tmp_path)
+    [j] = again.list()
+    assert j["status"] == "stopped"
+
+
+def test_prune_keeps_newest(tmp_path):
+    t = [1000.0]
+    b = jobs.JobBook(tmp_path, clock=lambda: t[0])
+    for i in range(12):
+        t[0] += 1
+        b.observe("out", "state", st("capture"))
+        b.observe("out", "state", st("idle"))
+    b.prune(keep=5)
+    assert len(b.list(100)) == 5

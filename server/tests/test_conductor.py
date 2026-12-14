@@ -3,7 +3,7 @@ import asyncio, json, sys, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import flow, intents, wsproto  # noqa: E402
 
 MODS = {"list-it": {"title": "List it", "say": "list it", "default": True, "phrases": ["list it", "sell this"],
