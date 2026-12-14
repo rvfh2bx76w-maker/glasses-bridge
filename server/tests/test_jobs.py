@@ -55,3 +55,14 @@ def test_prune_keeps_newest(tmp_path):
         b.observe("out", "state", st("idle"))
     b.prune(keep=5)
     assert len(b.list(100)) == 5
+
+
+def test_splitter_handles_streams_without_delimiters(tmp_path):
+    import shutil, pytest, testkit
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+    clip = testkit.make_screen_clip(folder=tmp_path).read_bytes()
+    plain = b"".join(b"\x00\x00\x00\x01" + n for n in testkit.nal_units(clip) if ((n[0] >> 1) & 0x3F) != 35)
+    _, with_aud = testkit.access_units(clip)
+    _, without = testkit.access_units(plain)
+    assert len(with_aud) == len(without) == 45

@@ -110,19 +110,29 @@ def length_prefixed(nals):
 
 
 def access_units(annexb: bytes):
-    """Split an Annex-B HEVC stream (made with aud=1) into (params, [(nals, keyframe)])."""
-    params, aus, cur = [], [], []
+    """Split an Annex-B HEVC stream into (params, [(nals, keyframe)]).
+
+    A new picture starts at an access unit delimiter or at a slice whose
+    first_slice_segment_in_pic_flag is set (the phone's recordings have no delimiters).
+    """
+    params, aus, cur, pending = [], [], [], []
     for n in nal_units(annexb):
         t = (n[0] >> 1) & 0x3F
-        if t == 35:                      # access unit delimiter
+        if t == 35:                                  # access unit delimiter
             if cur:
                 aus.append(cur)
             cur = []
         elif t in (32, 33, 34):
             if len(params) < 3:
                 params.append(n)
-        else:
-            cur.append(n)
+        elif t <= 31:                                # a slice
+            if len(n) > 2 and n[2] & 0x80 and cur:   # first slice of a new picture
+                aus.append(cur)
+                cur = []
+            cur += pending + [n]
+            pending = []
+        else:                                        # SEI and the like go with the next slice
+            pending.append(n)
     if cur:
         aus.append(cur)
     out = []
