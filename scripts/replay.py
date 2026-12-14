@@ -3,6 +3,8 @@
 Usage (on EVO-X1, against a second copy so the live one is untouched):
   python scripts\\replay.py --sessions "C:\\Users\\Michael Bever\\Tools\\glasses-bridge\\data\\sessions" --spawn
   python scripts\\replay.py --port 8796 --login you@example.com --sessions ...   (an existing bridge)
+  An existing bridge only believes the login from tailscale serve, so start that copy with
+  GB_TS_HEADER_TRUST=any (never the live one); --spawn does this for you.
 
 --spawn starts a throwaway bridge on a free port with its own data folder and the real models.json,
 so Read screen uses the real vision models. Prints one line per session and a summary.

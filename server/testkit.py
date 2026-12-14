@@ -250,7 +250,10 @@ class Service:
     def __init__(self, stub: Stub, folder=None, extra_config=None):
         self.dir = Path(folder or tempfile.mkdtemp(prefix="gbsvc-"))
         self.port = free_port()
-        cfg = {"host": "127.0.0.1", "port": self.port, "allowed_logins": [self.LOGIN], **(extra_config or {})}
+        # Tests talk to the bridge directly, not through tailscale serve, so they turn the proxy check
+        # off; tests/test_ts_peer.py covers the check itself.
+        cfg = {"host": "127.0.0.1", "port": self.port, "allowed_logins": [self.LOGIN],
+               "ts_header_trust": "any", **(extra_config or {})}
         (self.dir / "config.json").write_text(json.dumps(cfg))
         mods = json.loads((HERE / "modules.json").read_text(encoding="utf-8"))
         mods["list-it"]["endpoint"] = f"http://127.0.0.1:{stub.port}/v1/messages"
