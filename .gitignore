@@ -5,3 +5,6 @@ Payload/
 .DS_Store
 xcuserdata/
 Local.xcconfig
+server/config.json
+data/
+__pycache__/

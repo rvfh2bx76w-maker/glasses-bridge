@@ -30,3 +30,13 @@ Before the first run:
 Patterns adapted from MIT-licensed projects:
 rodcone/flutter_meta_wearables_dat (stream setup, session start and Info.plist recipe)
 and ethanpaschkes/meta-glasses-voice-bridge (registration and photo flow).
+
+## Receiver on EVO-X1 (server/)
+
+`server/receiver.py` takes the phone's WebSocket at `/glasses`, saves each run to
+`data/sessions/<time>/` (video.h265, video.mp4 when ffmpeg is present, photos,
+events.jsonl) and shows a live status page at `/`. Standard library only.
+It listens on 127.0.0.1:8796; `tailscale serve` publishes it on the tailnet as
+`https://evo-x1.<tailnet>.ts.net:8796`, and only Tailscale logins listed in
+`server/config.json` get in. `server/install_evo.ps1` sets up the logon task and
+the serve rule. In the app, set Server to `wss://evo-x1.<tailnet>.ts.net:8796/glasses`.
