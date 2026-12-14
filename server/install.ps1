@@ -15,6 +15,8 @@ $ErrorActionPreference = "Stop"
 $server = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent $server
 $name = "GlassesBridge"
+# The real account (USERDOMAIN can read WORKGROUP in remote shells).
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
 function Say($m) { Write-Output "[install] $m" }
 
@@ -50,7 +52,7 @@ if ($LASTEXITCODE) { Say "warning: numpy or Pillow missing; Read screen will fai
 # 3. task
 $action = New-ScheduledTaskAction -Execute $py -Argument "`"$server\bridge.py`"" -WorkingDirectory $server
 $watch = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2)
-$logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$logon = New-ScheduledTaskTrigger -AtLogOn -User $me
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
@@ -58,12 +60,12 @@ $mode = ""
 try {
     # Best: runs at boot, before anyone logs on (needs an elevated shell).
     $boot = New-ScheduledTaskTrigger -AtStartup
-    $who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
+    $who = New-ScheduledTaskPrincipal -UserId $me -LogonType S4U -RunLevel Limited
     Register-ScheduledTask -TaskName $name -Action $action -Trigger @($boot, $logon, $watch) `
         -Principal $who -Settings $settings -Force | Out-Null
     $mode = "starts at boot, no logon needed"
 } catch {
-    $who = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    $who = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $name -Action $action -Trigger @($logon, $watch) `
         -Principal $who -Settings $settings -Force | Out-Null
     $mode = "starts at logon (run this once from an admin PowerShell to start at boot)"
