@@ -203,7 +203,34 @@ def ocr_prep(img):
     return ImageOps.autocontrast(g, cutoff=1)
 
 
-def process(ff, src, out, first, count, tess=None, scale=2, single_too=True):
+VISION_PROMPT = ("Transcribe all readable text on the screen in this photo, exactly as written, "
+                 "top to bottom, keeping line breaks. Skip anything you cannot read. No commentary.")
+
+
+def vision_read(image, max_side=1600):
+    """Read the text with a vision model. Models are per module in models.json
+    (module "screenread", job "read"), tried in order: local first, cloud fallback.
+    Returns (text, "provider model")."""
+    import base64, io
+    import router  # same folder; shared with the conductor
+    img = image if isinstance(image, Image.Image) else Image.open(image)
+    img = img.convert("RGB")
+    s = min(1.0, max_side / max(img.size))
+    if s < 1:
+        img = img.resize((int(img.size[0] * s), int(img.size[1] * s)), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=90)
+    url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    msgs = [{"role": "user", "content": [{"type": "text", "text": VISION_PROMPT},
+                                         {"type": "image_url", "image_url": {"url": url}}]}]
+    text, t = router.run("screenread", "read", msgs, max_tokens=1500, timeout=90)
+    text = (text or "").strip()
+    if not text:
+        raise RuntimeError("the vision model returned no text")
+    return text, f"{t['provider']} {t['model']}"
+
+
+def process(ff, src, out, first, count, tess=None, scale=2, single_too=True, vision=True):
     """Stack frames [first, first+count) of src into out/stack.png (+ text).
 
     Returns a dict with the files made, the frame counts, timings and OCR text.
@@ -225,15 +252,24 @@ def process(ff, src, out, first, count, tess=None, scale=2, single_too=True):
         files.append("single.png")
     res = {"frames": len(frames), "aligned": used, "dropped": lost, "first": first,
            "files": files, "stack_seconds": round(time.time() - t0, 1), "text": None, "ocr": None}
-    if tess:
-        t1 = time.time()
+    t1 = time.time()
+    if vision:
+        try:
+            res["text"], res["ocr"] = vision_read(img)
+            (out / "text.txt").write_text(res["text"], encoding="utf-8")
+            files.append("text.txt")
+        except Exception as e:
+            res["vision_error"] = str(e)
+    if res["text"] is None and tess:  # last resort when no vision model answered
         try:
             res["text"] = ocr(tess, out / "stack_gray.png", out / "text")
             res["ocr"] = "tesseract"
             files.append("text.txt")
         except Exception as e:
             res["ocr_error"] = str(e)
-        res["ocr_seconds"] = round(time.time() - t1, 1)
+    if res["text"] is None:
+        res["ocr_error"] = res.get("ocr_error") or res.get("vision_error") or "no reader available"
+    res["ocr_seconds"] = round(time.time() - t1, 1)
     (out / "result.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
     return res
 
@@ -247,9 +283,10 @@ def main():
     ap.add_argument("--ffmpeg", default=shutil.which("ffmpeg"))
     ap.add_argument("--tesseract")
     ap.add_argument("--ocr-single", action="store_true", help="also OCR the single frame")
+    ap.add_argument("--no-vision", action="store_true", help="skip the vision model, Tesseract only")
     a = ap.parse_args()
     tess = find_tesseract(a.tesseract)
-    res = process(a.ffmpeg, a.src, a.out, a.first, a.count, tess)
+    res = process(a.ffmpeg, a.src, a.out, a.first, a.count, tess, vision=not a.no_vision)
     if a.ocr_single and tess:
         out = Path(a.out)
         ocr_prep(Image.open(out / "single.png")).save(out / "single_gray.png")

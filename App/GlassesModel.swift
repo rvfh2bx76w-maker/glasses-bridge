@@ -211,7 +211,13 @@ final class GlassesModel: ObservableObject {
     func startStream() async {
         guard !streamRunning else { return }
         do {
-            let status = try await Wearables.shared.requestPermission(.camera)
+            // Ask Meta AI only when the camera is not already granted. Calling
+            // requestPermission every time sends him to the Meta AI app on
+            // every start, even after "Always allow".
+            var status = try await Wearables.shared.checkPermissionStatus(.camera)
+            if status != .granted {
+                status = try await Wearables.shared.requestPermission(.camera)
+            }
             guard status == .granted else {
                 lastError = "Camera access was not granted (\(status)). Approve it in the Meta AI app."
                 return

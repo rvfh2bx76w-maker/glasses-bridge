@@ -1,5 +1,5 @@
 {
-  "_doc": "Which models the glasses conductor uses, per module and per job. Tried in order. Edit to swap; no restart needed. Cloud entries need the key name to exist in the vault.",
+  "_doc": "Which models the glasses conductor uses, per module and per job. Tried in order. Edit to swap; no restart needed. Cloud entries need the key name to exist in the vault. screenread/read = vision models that read text off the stacked screen image; Tesseract is only the last fallback.",
   "providers": {
     "estate": {"base": "http://100.94.110.38:8090/v1", "timeout": 20},
     "openrouter": {"base": "https://openrouter.ai/api/v1", "key_secret": "OPENROUTER_API_KEY", "timeout": 30}
@@ -14,6 +14,10 @@
     },
     "make-a-part": {
       "intent": [{"provider": "estate", "model": "route:quick_tasks"}]
+    },
+    "screenread": {
+      "read": [{"provider": "estate", "model": "route:vision"},
+               {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.5"}]
     }
   }
 }

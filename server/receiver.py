@@ -259,16 +259,26 @@ class Session:
             if not ff:
                 raise RuntimeError("ffmpeg not found")
             tess = screenread.find_tesseract(CONFIG.get("tesseract"))
+            first = cap["skip"]
             if count < 5:
-                raise RuntimeError(f"only {count} frames came in; hold still a bit longer")
-            res = screenread.process(ff, folder / "clip.h265", folder, cap["skip"], count, tess)
+                # Few or no new frames arrived after the tap (the stream paused).
+                # Use the last second or so that was already buffered instead.
+                total = len(cap["aus"])
+                if total < 5:
+                    raise RuntimeError(f"only {total} frames came in; hold still a bit longer")
+                first = max(0, total - 30)
+                count = total - first
+                log(f"screen capture {cap['id']}: no new frames, using the {count} buffered ones")
+            res = screenread.process(ff, folder / "clip.h265", folder, first, count, tess)
             for name in ("stack.png", "single.png", "text.txt"):
                 if (folder / name).exists():
                     shutil.copyfile(folder / name, ROOT / "data" / f"screen_{name}")
             SCREEN.update(state="done", text=res.get("text"), result=res,
-                          error=res.get("ocr_error") or (None if tess else "Tesseract not found, so no text"))
+                          error=None if res.get("text") is not None else res.get("ocr_error"))
             log(f"screen capture {cap['id']}: {res['aligned']}/{res['frames']} frames lined up, "
-                f"{len(res.get('text') or '')} characters read, {res['stack_seconds']} s")
+                f"{len(res.get('text') or '')} characters read by {res.get('ocr')}, "
+                f"{res['stack_seconds']} s + {res.get('ocr_seconds')} s"
+                + (f" (vision failed: {res['vision_error']})" if res.get("vision_error") else ""))
         except Exception as e:
             SCREEN.update(state="failed", error=str(e))
             log(f"screen capture {cap['id']} failed: {e!r}")

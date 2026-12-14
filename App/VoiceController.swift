@@ -255,7 +255,10 @@ final class VoiceController: NSObject, ObservableObject {
 
         if glassesSpeech == nil {
             do {
-                let status = try await Wearables.shared.requestPermission(.microphone)
+                var status = try await Wearables.shared.checkPermissionStatus(.microphone)
+                if status != .granted {
+                    status = try await Wearables.shared.requestPermission(.microphone)
+                }
                 if status == .granted, let sp = try session.addSpeech() {
                     glassesSpeech = sp
                     ears = "glasses"

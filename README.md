@@ -50,14 +50,18 @@ that wreck OCR. `server/screenread.py` fixes that with burst stacking: the
 receiver keeps about 2 seconds of video after you trigger it, lines every frame
 up on the first (phase correlation on low-pass-weighted tiles, then a
 shift/turn/zoom fit), places them on a 2x grid and averages them. The text
-stays put while the moiré, banding and noise average away; then Tesseract reads
-it. On the synthetic moiré test clip, Tesseract read 0% of the words from one
-frame and 81% from the stack.
+stays put while the moiré, banding and noise average away; then a vision model reads
+the stacked picture. The models are set per module in `server/models.json`
+(`screenread` / `read`), tried in order: the estate gateway's local
+`route:vision` model on EVO-X1 first, then Claude Sonnet through OpenRouter
+(that one sends the screen picture to the cloud). Tesseract is only the last
+fallback; on real monitors it gave mostly garbage. If no new frames arrive after
+the tap, the receiver uses the last second of video it already had.
 
 Trigger it with **Read screen** in the app (0.2.0+) or on the page at `/`.
 Hold your head still for the 2 seconds. Results: the page (text + stacked
 picture), `/screen/status.json`, `/screen/stack.png`, `/screen/text.txt`, the app,
 and `data/sessions/<time>/screens/<id>/`. Needs numpy and Pillow in the
-receiver's Python (only for this feature) and Tesseract (path in config.json as
-`"tesseract"`, or found in Program Files). By hand on any video:
+receiver's Python (only for this feature); Tesseract (path in config.json as
+`"tesseract"`, or found in Program Files) is optional. `--no-vision` skips the models. By hand on any video:
 `python server/screenread.py video.h265 --first 0 --count 50 --out out --ocr-single`.
