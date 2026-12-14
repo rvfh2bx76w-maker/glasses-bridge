@@ -147,7 +147,8 @@ class Conductor:
                     enc.append({"name": name, "data_b64": base64.b64encode(jpg).decode()})
                 body = {**payload, "edits": {**edits, "photos": enc}}
         log(f"{module} {msg_type} {'photos=%d' % len(body.get('photos', [])) if msg_type == 'job.submit' else body.get('decision')}")
-        ok, reply = await loop.run_in_executor(None, post, mod.get("endpoint"), msg_type, body)
+        headers = await loop.run_in_executor(None, auth_headers, mod)
+        ok, reply = await loop.run_in_executor(None, post, mod.get("endpoint"), msg_type, body, 900, headers)
         log(f"{module} <- {reply.get('type') if ok else 'error'} "
             f"{(reply.get('payload') or {}).get('status') if ok else reply.get('error')}")
         if self.observe:
@@ -300,11 +301,42 @@ async def http(writer, code, ctype, body):
         writer.close()
 
 
-def post(endpoint, type_, payload, timeout=900):
+_SECRETS = {}   # vault name -> (value, fetched_at); never logged
+
+
+def vault_secret(name):
+    """A secret from Mike's tailnet vault (secrets-vault-client), cached 10 minutes. Never logged."""
+    hit = _SECRETS.get(name)
+    if hit and time.time() - hit[1] < 600:
+        return hit[0]
+    client = Path(os.environ.get("GB_VAULT_CLIENT") or (Path.home() / "Tools" / "secrets-vault-client"))
+    try:
+        if str(client) not in sys.path:
+            sys.path.insert(0, str(client))
+        import tailnet_vault  # noqa: E402
+        val = (tailnet_vault.get_secret(name) or "").strip()
+    except Exception as e:
+        log(f"vault lookup for {name} failed: {type(e).__name__}")
+        val = ""
+    if val:
+        _SECRETS[name] = (val, time.time())
+    return val
+
+
+def auth_headers(mod):
+    """Module auth from modules.json, e.g. {"bearer_vault": "SPG_API_TOKEN"}. Secrets come only from the vault."""
+    name = (mod.get("auth") or {}).get("bearer_vault")
+    if not name:
+        return {}
+    tok = vault_secret(name)
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def post(endpoint, type_, payload, timeout=900, headers=None):
     if not endpoint:
         return False, {"error": "that module isn't connected yet"}
     req = urllib.request.Request(endpoint, data=json.dumps(envelope(type_, payload)).encode(),
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return True, json.loads(r.read())

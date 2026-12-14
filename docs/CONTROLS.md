@@ -9,6 +9,7 @@ line back, so you know what it heard.
 | "Hey Meta, start Glasses Bridge", or double-press the capture button | Tone. "Ready. Say list it or make a part." |
 | Say "list it" (or "sell this", "make a listing"), or press capture once | Starts List it |
 | iPhone: Action Button or Back Tap Shortcut opening `glassesbridge://module/list-it` | Same, straight into List it |
+| Say "concierge" (or "do this for me", "handle this for me") | Starts the Concierge: no photos, it asks what you want done |
 
 ## Photos (List it wants 3 to 8)
 | You do | It does |
@@ -40,6 +41,19 @@ It reads the title, suggested price and anything it needs from you, then waits.
 | "cancel", or the touchpad back gesture | Ends without a decision; nothing posted |
 
 "help" works anywhere and says what you can say at that step.
+
+## Concierge (SPG Personal Concierge)
+Say what you want done, like "email my landlord that the sink is leaking" or "cancel my
+gym membership", then stop talking or say "done". It drafts on Helios (the email in your
+own voice) and reads back exactly what it will do: who it goes to, the subject, every word,
+any amount.
+| You say | It does |
+|---|---|
+| "go", then "yes" | Approves exactly what it just read, nothing else. If the draft changed since, it reads the new one instead |
+| anything else, like "make it shorter" | Redrafts with that change and reads it back |
+| "stop" | Cancels the task. Nothing is sent |
+Texts too long to hear in full (over 700 characters) are left on the Concierge page in SPG
+for you to read and approve there. The bridge gets its SPG key from the vault (SPG_API_TOKEN).
 
 ## Which AI does the thinking
 Speech-to-text runs on the glasses (or the iPhone), speech out is the iPhone's own
