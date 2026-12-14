@@ -21,11 +21,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Unit tests (BridgeCore)
+        run: |
+          xcodebuild -version
+          swift test --package-path BridgeCore
+
       - name: Cache Swift packages
         uses: actions/cache@v4
         with:
           path: build/SourcePackages
-          key: spm-${{ hashFiles('project.yml') }}
+          key: spm-${{ hashFiles('project.yml', 'BridgeCore/Package.swift') }}
 
       - name: Generate the Xcode project
         run: |
@@ -44,12 +49,24 @@ jobs:
             -derivedDataPath build \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            | tail -n 80
+            > xcodebuild.log 2>&1 || {
+              echo "::group::Compiler errors"
+              grep -E "error:" xcodebuild.log | sort -u | head -n 150
+              echo "::endgroup::"
+              tail -n 60 xcodebuild.log
+              exit 1
+            }
+          grep -E "warning:" xcodebuild.log | grep -v "/SourcePackages/" | sort -u | head -n 60 || true
+          tail -n 15 xcodebuild.log
 
       - name: Package the .ipa (iloader signs it on Helios)
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/GlassesBridge.app Payload/
+          # Check what was built: version, and the Siri/Shortcuts metadata the App Intents need.
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" Payload/GlassesBridge.app/Info.plist
+          test -d Payload/GlassesBridge.app/Metadata.appintents || { echo "::error::App Intents metadata missing"; exit 1; }
+          ls Payload/GlassesBridge.app/Metadata.appintents
           # Xcode marks embedded framework binaries read-only (0555); Windows sideloaders
           # (iloader) then cannot re-sign them in place. Make everything owner-writable.
           chmod -R u+w Payload

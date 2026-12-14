@@ -2,55 +2,51 @@ import Foundation
 import AVFoundation
 import Speech
 import UIKit
-import UserNotifications
 import MWDATCore
 import MWDATInputs
 import MWDATSpeech
+import BridgeCore
 
-/// The glasses controls on the phone side.
+/// The glasses' ears, mouth and buttons on the phone side.
 ///
-/// The phone is only ears, mouth and buttons. Every decision (what a press means,
-/// when a capture or a description is over, what to say back) is made by the
-/// conductor on EVO-X1 (server/flow.py), so the rules can change without a new
-/// build. This class:
-///   - sends glasses button and touchpad events (DAT Inputs) as `input`,
-///   - sends what you say as `speech` (DAT Speech on the glasses, or the phone's
-///     own recognizer on the Bluetooth mic when that is not available),
-///   - turns "Hey Meta, start Glasses Bridge" (Voice Invocations) into `cmd wake`,
-///   - speaks `say` through the glasses speakers, plays `chime` tones,
-///   - takes photos on `capture`, starts and stops the camera on `stream`,
-///   - posts an iPhone notification on `notify` when the app is not in front.
+/// The phone makes no decisions: what a tap means, when a capture is over and
+/// what to say back are all decided by the conductor on EVO-X1. This class
+///   - keeps a device session armed with Inputs (temple touchpad) in standby,
+///     and re-arms it when the glasses are put back on or the session drops,
+///     so a double tap works without opening the app,
+///   - listens with the glasses' own speech recognizer (or the iPhone's, as a
+///     backup) when the conductor asks, restarting it before its one-minute stop,
+///   - speaks lines and plays tones through the glasses,
+///   - answers "Hey Meta, start Glasses Bridge" (needs a release-channel build).
 @MainActor
 final class VoiceController: NSObject, ObservableObject {
-    // What the screen shows.
-    @Published var link = "off"
-    @Published var phase = "idle"
-    @Published var moduleTitle: String?
-    @Published var photos = 0
-    @Published var minPhotos = 0
-    @Published var maxPhotos = 0
-    @Published var transcript = ""
-    @Published var heard = ""
-    @Published var lastSaid = ""
-    @Published var question: String?
-    @Published var options: [String] = []
-    @Published var hint = ""
-    @Published var parked = false
-    @Published var buttons = "off"          // glasses buttons (DAT Inputs)
-    @Published var ears = "none"            // "glasses", "phone" or "none"
-    @Published var listenMode = "off"
-    @Published var heyMeta = "off"          // Voice Invocations
-    @Published var problem: String?
+    enum Ears: String { case glasses, phone, none }
 
-    private let socket = ControlSocket()
+    @Published private(set) var buttons = "off"           // Inputs state, in words
+    @Published private(set) var buttonsActive = false
+    @Published private(set) var ears: Ears = .none
+    @Published private(set) var listenMode = "off"
+    @Published private(set) var heyMeta = "off"
+    @Published private(set) var speaking = false
+    @Published private(set) var lastSaid = ""
+    @Published private(set) var lastHeard = ""
+    @Published private(set) var problem: String?
+    @Published private(set) var standbyArmed = false
+
+    /// A touchpad or button event for the conductor.
+    var onInput: (([String: JSONValue], String) -> Void)?
+    /// Something heard: (text, final, source).
+    var onSpeech: ((String, Bool, String) -> Void)?
+    /// "Hey Meta, start Glasses Bridge".
+    var onInvoked: (() -> Void)?
+    /// Inputs, speech or Hey Meta changed: send capabilities again.
+    var onCapabilities: (() -> Void)?
+
     private weak var glasses: GlassesModel?
     private let synth = AVSpeechSynthesizer()
-    private var url: URL?
-    private var token = ""
-    private var reconnectTask: Task<Void, Never>?
-    private var streamStartedHere = false
 
-    // Glasses (DAT) pieces.
+    // Glasses (DAT) pieces, all tied to one armed session.
+    private var armedSession: DeviceSession?
     private var inputs: Inputs?
     private var inputsTask: Task<Void, Never>?
     private var inputTokens: [any AnyListenerToken] = []
@@ -58,8 +54,19 @@ final class VoiceController: NSObject, ObservableObject {
     private var speechTokens: [any AnyListenerToken] = []
     private var invocations: VoiceInvocationsStream?
     private var invocationTokens: [any AnyListenerToken] = []
+    private var arming = false
+    private var rearmTask: Task<Void, Never>?
+    private var rearmBackoff = Backoff(jitter: 0.1)
+    private var everActive = false
 
-    // Phone recognizer, used when DAT Speech is not available.
+    // Speech keep-alive (both recognizers stop by themselves after about a minute).
+    private let keepAlive = SpeechKeepAlive()
+    private var listenStartedAt: Date?
+    private var lastWordsAt: Date?
+    private var keepAliveTask: Task<Void, Never>?
+    private var lastRestart = Date.distantPast
+
+    // Phone recognizer, used when the glasses' speech isn't available.
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -67,249 +74,261 @@ final class VoiceController: NSObject, ObservableObject {
     private var phoneText = ""
     private var recognitionGen = 0
     private var endpointTask: Task<Void, Never>?
+    private var resumePhoneAfterSpeech = false
 
     // One number per utterance so the conductor can drop a repeat of the same one.
     private var seq = 0
-    private var speaking = false
     private var quietUntil = Date.distantPast
-
     private var chimes: [String: AVAudioPlayer] = [:]
+    private var audioListening = false
+    private var releaseTask: Task<Void, Never>?
+
+    var handsFreeEnabled: Bool { UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true }
 
     func attach(_ glasses: GlassesModel) {
         guard self.glasses == nil else { return }
         self.glasses = glasses
         synth.delegate = self
-        glasses.onPhoto = { [weak self] data in self?.photoTaken(data) }
-        socket.onState = { [weak self] state in Task { @MainActor in self?.linkChanged(state) } }
-        socket.onMessage = { [weak self] type, payload in
-            Task { @MainActor in self?.handle(type: type, payload: payload) }
-        }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         useAudio(listening: false)
     }
 
-    // MARK: Link to the conductor
-
-    func connect(url: String, token: String) {
-        guard let u = URL(string: url) else { return }
-        self.url = u
-        self.token = token
-        reconnectTask?.cancel()
-        socket.connect(url: u, token: token, hello: hello())
-        Task { await armGlasses() }
+    var capabilities: [String: JSONValue] {
+        ["inputs": .bool(buttonsActive), "speech": .string(ears.rawValue),
+         "voice_invocation": .bool(heyMeta == "on"), "tts": true, "standby": .bool(standbyArmed)]
     }
 
-    func disconnect() {
-        url = nil
-        reconnectTask?.cancel()
-        setListening("off")
-        socket.disconnect()
-    }
+    // MARK: Standby
 
-    func appBecameActive() {
-        if let u = url, link != "connected", link != "connecting" {
-            socket.connect(url: u, token: token, hello: hello())
+    /// Arms the glasses for hands-free use: a device session with Inputs and
+    /// Speech attached, ready for a double tap. Safe to call often.
+    func arm(_ reason: String) async {
+        guard handsFreeEnabled, let g = glasses, g.registration == .registered, !arming else { return }
+        if let s = armedSession, s.state == .started, inputs != nil, glassesSpeech != nil || ears == .phone { return }
+        arming = true
+        defer { arming = false }
+        blog("controls", "arming (\(reason))")
+        let session: DeviceSession
+        do {
+            session = try await g.controlSession()
+        } catch {
+            buttons = "glasses not connected"
+            buttonsActive = false
+            standbyArmed = false
+            blog("controls", "arm failed: \(error.localizedDescription)")
+            if g.glassesReady { scheduleRearm("session didn't start") }
+            onCapabilities?()
+            return
         }
-        if url != nil, buttons != "active" { Task { await armGlasses() } }
+        if armedSession !== session { forgetSessionPieces() }
+        armedSession = session
+        addInputs(session)
+        await addSpeech(session)
+        startInvocations()
+        standbyArmed = inputs != nil
+        if standbyArmed { rearmBackoff.reset() }
+        onCapabilities?()
+        applyListening()
     }
 
-    private func hello() -> [String: Any] {
-        [
-            "app": "glasses-bridge-ios",
-            "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
-            "capabilities": [
-                "inputs": buttons == "active",
-                "speech": ears,
-                "voice_invocation": heyMeta == "on",
-                "tts": true,
-            ] as [String: Any],
-        ]
+    /// The session ended: everything hanging off it is gone. Arm again soon.
+    func sessionEnded() {
+        forgetSessionPieces()
+        armedSession = nil
+        standbyArmed = false
+        buttons = "off"
+        buttonsActive = false
+        onCapabilities?()
+        scheduleRearm("session ended")
     }
 
-    private func linkChanged(_ state: String) {
-        link = state
-        guard state == "dropped" || state == "failed", url != nil else { return }
-        reconnectTask?.cancel()
-        reconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled, let self, let u = self.url else { return }
-            self.link = "reconnecting"
-            self.socket.connect(url: u, token: self.token, hello: self.hello())
+    /// Glasses put back on: Inputs stop delivering after that, so re-add them.
+    func glassesPutOn() {
+        guard let s = armedSession, s.state == .started else {
+            Task { await arm("put back on") }
+            return
+        }
+        blog("controls", "re-arming buttons after the glasses were put back on")
+        dropInputs()
+        try? s.removeInputs()
+        addInputs(s)
+        standbyArmed = inputs != nil
+        onCapabilities?()
+    }
+
+    func stopStandby() {
+        rearmTask?.cancel()
+        forgetSessionPieces()
+        armedSession = nil
+        standbyArmed = false
+        buttons = "off"
+        buttonsActive = false
+        onCapabilities?()
+    }
+
+    private func scheduleRearm(_ why: String) {
+        guard handsFreeEnabled else { return }
+        rearmTask?.cancel()
+        let delay = rearmBackoff.next()
+        blog("controls", "re-arm in \(Int(delay)) s (\(why))")
+        rearmTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.glasses?.glassesReady == true else { return }
+            await self.arm("retry after \(why)")
         }
     }
 
-    // MARK: Commands from the screen, Shortcuts and the Action Button
-
-    func command(_ name: String, arg: String? = nil) {
-        var p: [String: Any] = ["name": name]
-        if let arg { p["arg"] = arg }
-        socket.send(type: "cmd", payload: p)
-    }
-
-    /// glassesbridge://wake, glassesbridge://module/list-it, glassesbridge://cmd/done
-    /// (for an iOS Shortcut on the Action Button or Back Tap).
-    func handle(url: URL) -> Bool {
-        guard url.scheme == "glassesbridge" else { return false }
-        let parts = url.pathComponents.filter { $0 != "/" }
-        switch url.host {
-        case "wake": command("wake")
-        case "module": if let m = parts.first { command("module", arg: m) } else { command("wake") }
-        case "cmd": if let c = parts.first { command(c) } else { return false }
-        default: return false
+    private func forgetSessionPieces() {
+        dropInputs()
+        dropSpeech()
+        if invocations != nil {
+            invocations?.stop()
+            invocations = nil
+            let old = invocationTokens
+            invocationTokens = []
+            Task { for t in old { await t.cancel() } }
+            heyMeta = "off"
         }
-        return true
     }
 
-    // MARK: Messages from the conductor
+    private func dropInputs() {
+        inputsTask?.cancel()
+        inputsTask = nil
+        let old = inputTokens
+        inputTokens = []
+        Task { for t in old { await t.cancel() } }
+        inputs = nil
+        buttonsActive = false
+    }
 
-    private func handle(type: String, payload p: [String: Any]) {
-        switch type {
-        case "say":
-            say(p["text"] as? String ?? "", interrupt: p["interrupt"] as? Bool ?? true)
-        case "chime":
-            chime(p["name"] as? String ?? "ok")
-        case "listen":
-            setListening(p["mode"] as? String ?? "off")
-        case "capture":
-            if (p["action"] as? String) == "photo" {
-                Task { await glasses?.capturePhotoStartingStream() }
+    private func dropSpeech() {
+        glassesSpeech?.stop()
+        glassesSpeech = nil
+        let old = speechTokens
+        speechTokens = []
+        Task { for t in old { await t.cancel() } }
+        if ears == .glasses { ears = .none }
+    }
+
+    private func addInputs(_ session: DeviceSession) {
+        guard inputs == nil else { return }
+        do {
+            guard let i = try session.addInputs(configuration: InputsConfiguration(consumeBack: true)) else {
+                buttons = "not offered by the glasses"
+                return
             }
-        case "stream":
-            let on = p["on"] as? Bool ?? false
-            Task { await self.setStream(on) }
-        case "state":
-            phase = p["phase"] as? String ?? phase
-            moduleTitle = p["module_title"] as? String
-            photos = p["photos"] as? Int ?? 0
-            minPhotos = p["min_photos"] as? Int ?? 0
-            maxPhotos = p["max_photos"] as? Int ?? 0
-            transcript = p["transcript"] as? String ?? ""
-            question = p["question"] as? String
-            options = p["options"] as? [String] ?? []
-            hint = p["hint"] as? String ?? ""
-            parked = p["parked"] as? Bool ?? false
-        case "notify":
-            notify(title: p["title"] as? String ?? "Glasses Bridge", body: p["body"] as? String ?? "",
-                   onlyIfBackground: p["only_if_background"] as? Bool ?? true)
+            inputs = i
+            setButtons(i.state)
+            inputTokens.append(i.statePublisher.listen { [weak self] state in
+                Task { @MainActor in self?.inputsStateChanged(state) }
+            })
+            inputTokens.append(i.errorPublisher.listen { [weak self] error in
+                Task { @MainActor in self?.inputsFailed(error) }
+            })
+            inputsTask = Task { [weak self] in
+                for await event in i.events { self?.forward(event) }
+            }
+        } catch DeviceSessionError.capabilityAlreadyActive {
+            // Still attached from before; drop and add again on the next arm.
+            try? session.removeInputs()
+            buttons = "re-arming"
+        } catch {
+            buttons = "unavailable"
+            problem = "Glasses buttons: \(error.localizedDescription). They may need turning on in the Wearables Developer Center."
+            blog("controls", problem ?? "")
+        }
+    }
+
+    private func setButtons(_ state: InputsState) {
+        buttons = String(describing: state)
+        buttonsActive = (state == .active)
+        if buttonsActive { everActive = true }
+    }
+
+    private func inputsStateChanged(_ state: InputsState) {
+        let wasActive = buttonsActive
+        setButtons(state)
+        onCapabilities?()
+        if wasActive && state == .inactive {
+            // Usually the glasses came off. Re-add when they're back on, or retry shortly.
+            blog("controls", "buttons went inactive")
+            if glasses?.worn != false { scheduleInputsRearm() }
+        }
+    }
+
+    private func inputsFailed(_ error: InputsError) {
+        problem = "Glasses buttons: \(error.localizedDescription)"
+        blog("controls", "inputs error: \(error)")
+        switch error {
+        case .deviceDisconnected, .connectionClosed:
+            sessionEnded()
+        case .activationTimeout, .activationFailed, .communicationError:
+            scheduleInputsRearm()
         default:
             break
         }
     }
 
-    private func setStream(_ on: Bool) async {
-        guard let g = glasses else { return }
-        if on, !g.streamRunning {
-            await g.startStream()
-            streamStartedHere = g.streamRunning
-        } else if !on, streamStartedHere {
-            g.stopStream()
-            streamStartedHere = false
+    private func scheduleInputsRearm() {
+        rearmTask?.cancel()
+        let delay = rearmBackoff.next()
+        rearmTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.glassesPutOn()
         }
     }
 
-    private func photoTaken(_ jpeg: Data) {
-        // Photos only matter to the conductor while a capture is open.
-        guard phase == "capture" || phase == "choose" else { return }
-        socket.sendPhoto(jpeg)
-    }
-
-    // MARK: Glasses buttons, glasses speech, "Hey Meta"
-
-    /// Adds Inputs and Speech to the glasses session and starts Voice Invocations.
-    /// Each is optional: whatever fails, the phone fallbacks keep the flow working.
-    func armGlasses() async {
-        guard let g = glasses else { return }
-        let session: DeviceSession
-        do { session = try await g.controlSession() } catch {
-            buttons = "no glasses"
-            problem = "Glasses controls: \(error.localizedDescription)"
-            sendCapabilities()
-            return
-        }
-
-        if inputs == nil {
-            do {
-                if let i = try session.addInputs(configuration: InputsConfiguration(consumeBack: true)) {
-                    inputs = i
-                    buttons = String(describing: i.state)
-                    inputTokens.append(i.statePublisher.listen { [weak self] state in
-                        Task { @MainActor in
-                            self?.buttons = String(describing: state)
-                            self?.sendCapabilities()
-                        }
-                    })
-                    inputTokens.append(i.errorPublisher.listen { [weak self] error in
-                        Task { @MainActor in self?.problem = "Glasses buttons: \(error)" }
-                    })
-                    inputsTask = Task { [weak self] in
-                        for await event in i.events { self?.forward(event) }
-                    }
-                } else {
-                    buttons = "not offered"
-                }
-            } catch {
-                buttons = "unavailable"
-                problem = "Glasses buttons: \(error). They may need enabling in the Wearables Developer Center."
-            }
-        }
-
+    private func addSpeech(_ session: DeviceSession) async {
         if glassesSpeech == nil {
-            do {
-                var status = try await Wearables.shared.checkPermissionStatus(.microphone)
-                if status != .granted {
-                    status = try await Wearables.shared.requestPermission(.microphone)
-                }
-                if status == .granted, let sp = try session.addSpeech() {
-                    glassesSpeech = sp
-                    ears = "glasses"
-                    speechTokens.append(sp.transcriptionPublisher.listen { [weak self] r in
-                        Task { @MainActor in self?.heardText(r.text, final: r.isFinal, source: "glasses") }
-                    })
-                    speechTokens.append(sp.errorPublisher.listen { [weak self] error in
-                        Task { @MainActor in self?.glassesSpeechFailed("\(error)") }
-                    })
-                }
-            } catch {
-                problem = "Glasses speech: \(error). Using the phone's recognizer."
+            var allowed = await glasses?.permission(.microphone) == .granted
+            if !allowed, UIApplication.shared.applicationState == .active {
+                // Asking opens Meta AI, so only while the person is looking at the app.
+                allowed = await glasses?.ensurePermission(.microphone) ?? false
             }
-        }
-        if glassesSpeech == nil { ears = await phoneSpeechAllowed() ? "phone" : "none" }
-
-        if invocations == nil, let device = g.activeDevice {
-            do {
-                let stream = try VoiceInvocationsStream(wearables: Wearables.shared)
-                invocationTokens.append(stream.invocationsPublisher.listen { [weak self] invocation in
-                    Task { @MainActor in self?.invoked(invocation) }
-                })
-                invocationTokens.append(stream.errorPublisher.listen { [weak self] error in
-                    Task { @MainActor in
-                        self?.heyMeta = "error"
-                        self?.problem = "Hey Meta launch: \(error)"
+            if allowed {
+                do {
+                    if let sp = try session.addSpeech() {
+                        glassesSpeech = sp
+                        ears = .glasses
+                        speechTokens.append(sp.transcriptionPublisher.listen { [weak self] r in
+                            Task { @MainActor in self?.heardText(r.text, final: r.isFinal, source: "glasses") }
+                        })
+                        speechTokens.append(sp.errorPublisher.listen { [weak self] error in
+                            Task { @MainActor in self?.glassesSpeechFailed(error) }
+                        })
+                        speechTokens.append(sp.statePublisher.listen { [weak self] state in
+                            Task { @MainActor in self?.glassesSpeechState(state) }
+                        })
                     }
-                })
-                try stream.start(deviceIdentifier: device)
-                invocations = stream
-                heyMeta = "on"
-            } catch {
-                heyMeta = "unavailable"
+                } catch DeviceSessionError.capabilityAlreadyActive {
+                    try? session.removeSpeech()
+                } catch {
+                    problem = "Glasses speech: \(error.localizedDescription). Using the iPhone's recognizer."
+                    blog("controls", problem ?? "")
+                }
             }
         }
-        sendCapabilities()
-        setListening(listenMode)
+        if glassesSpeech == nil { ears = await phoneSpeechAllowed(ask: false) ? .phone : .none }
     }
 
-    private func sendCapabilities() {
-        socket.send(type: "hello", payload: hello())
-    }
-
-    private func glassesSpeechFailed(_ why: String) {
-        problem = "Glasses speech: \(why). Switched to the phone's recognizer."
-        glassesSpeech?.stop()
-        glassesSpeech = nil
-        Task {
-            ears = await phoneSpeechAllowed() ? "phone" : "none"
-            sendCapabilities()
-            setListening(listenMode)
+    private func startInvocations() {
+        guard invocations == nil, let device = glasses?.activeDevice else { return }
+        do {
+            let stream = try VoiceInvocationsStream(wearables: Wearables.shared)
+            invocationTokens.append(stream.invocationsPublisher.listen { [weak self] invocation in
+                Task { @MainActor in self?.invoked(invocation) }
+            })
+            invocationTokens.append(stream.errorPublisher.listen { [weak self] error in
+                Task { @MainActor in
+                    self?.heyMeta = "unavailable"
+                    blog("controls", "Hey Meta: \(error)")
+                }
+            })
+            try stream.start(deviceIdentifier: device)
+            invocations = stream
+            heyMeta = "on"
+        } catch {
+            heyMeta = "unavailable"
         }
     }
 
@@ -318,10 +337,10 @@ final class VoiceController: NSObject, ObservableObject {
         if let launch = invocation as? LaunchApp {
             Task { _ = await launch.responseHandle.sendSuccess(actionOutput: nil) }
         }
-        command("wake")
+        onInvoked?()
     }
 
-    private nonisolated func describe(_ event: InputEvent) -> [String: Any]? {
+    private nonisolated func describe(_ event: InputEvent) -> ([String: JSONValue], String)? {
         switch event {
         case let .capture(press, _, _):
             let name: String
@@ -330,11 +349,11 @@ final class VoiceController: NSObject, ObservableObject {
             case .hold: name = "hold"
             case .doublePress: name = "doublePress"
             }
-            return ["kind": "capture", "press": name]
+            return (["kind": "capture", "press": .string(name)], "capture button: \(name)")
         case .select:
-            return ["kind": "select"]
+            return (["kind": "select"], "double tap")
         case .back:
-            return ["kind": "back"]
+            return (["kind": "back"], "back")
         case let .nav(direction, _, _):
             let d: String
             switch direction {
@@ -343,9 +362,9 @@ final class VoiceController: NSObject, ObservableObject {
             case .left: d = "left"
             case .right: d = "right"
             }
-            return ["kind": "nav", "direction": d]
+            return (["kind": "nav", "direction": .string(d)], "swipe \(d)")
         case .button:
-            return ["kind": "button"]
+            return (["kind": "button"], "action button")
         case .drag:
             return nil
         @unknown default:
@@ -354,49 +373,149 @@ final class VoiceController: NSObject, ObservableObject {
     }
 
     private func forward(_ event: InputEvent) {
-        guard let p = describe(event) else { return }
-        heard = "button: " + ((p["press"] as? String) ?? (p["direction"] as? String) ?? (p["kind"] as? String ?? ""))
-        socket.send(type: "input", payload: p)
+        guard let (payload, words) = describe(event) else { return }
+        blog("controls", "input: \(words)")
+        onInput?(payload, words)
     }
 
     // MARK: Listening
 
-    /// off: nothing is listening (saves the glasses battery, music keeps playing).
-    /// command / dictation: every partial and final result goes to the conductor;
-    /// it decides when you are done.
-    private func setListening(_ mode: String) {
+    /// off: nothing listens (saves battery, music keeps playing).
+    /// command / dictation: every partial and final goes to the conductor; it
+    /// decides when you're done.
+    func setListening(_ mode: String) {
         listenMode = mode
-        let on = (mode == "command" || mode == "dictation")
+        applyListening()
+    }
+
+    private var wantsToListen: Bool { listenMode == "command" || listenMode == "dictation" }
+
+    private func applyListening() {
+        keepAliveTask?.cancel()
+        keepAliveTask = nil
         if let sp = glassesSpeech {
-            if on { sp.start() } else { sp.stop() }
             stopPhoneRecognizer()
-            useAudio(listening: false)
+            if wantsToListen {
+                if sp.state != .started && sp.state != .starting { sp.start() }
+                markListenStart()
+                startKeepAlive()
+            } else {
+                sp.stop()
+            }
+            if !speaking { useAudio(listening: false) }
             return
         }
-        if on, ears == "phone" {
+        if wantsToListen, ears == .phone {
+            if speaking { resumePhoneAfterSpeech = true; return }
             startPhoneRecognizer()
+            startKeepAlive()
         } else {
             stopPhoneRecognizer()
             useAudio(listening: false)
         }
     }
 
+    private func markListenStart() {
+        listenStartedAt = Date()
+        lastWordsAt = nil
+    }
+
+    private func startKeepAlive() {
+        keepAliveTask?.cancel()
+        keepAliveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.wantsToListen, let started = self.listenStartedAt else { continue }
+                if self.keepAlive.decide(startedAt: started, lastWordsAt: self.lastWordsAt, now: Date()) == .restart {
+                    self.restartListening("keep-alive")
+                }
+            }
+        }
+    }
+
+    private func restartListening(_ why: String) {
+        guard wantsToListen, Date().timeIntervalSince(lastRestart) > 1 else { return }
+        lastRestart = Date()
+        blog("controls", "restarting speech (\(why))")
+        if let sp = glassesSpeech {
+            sp.stop()
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self, self.wantsToListen, let sp = self.glassesSpeech else { return }
+                sp.start()
+                self.markListenStart()
+            }
+        } else if ears == .phone, !speaking {
+            restartPhoneRecognizer()
+        }
+    }
+
+    private func glassesSpeechState(_ state: SpeechState) {
+        // The glasses stop listening on their own after about a minute. Start again.
+        if state == .stopped, wantsToListen, !speaking {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self, self.wantsToListen, let sp = self.glassesSpeech, sp.state == .stopped else { return }
+                blog("controls", "glasses speech stopped by itself; starting it again")
+                sp.start()
+                self.markListenStart()
+            }
+        }
+    }
+
+    private func glassesSpeechFailed(_ error: SpeechError) {
+        blog("controls", "glasses speech error: \(error)")
+        if error == .alreadyListening { return }
+        problem = "Glasses speech: \(error.localizedDescription). Switched to the iPhone's recognizer."
+        dropSpeech()
+        Task {
+            ears = await phoneSpeechAllowed(ask: false) ? .phone : .none
+            onCapabilities?()
+            applyListening()
+        }
+    }
+
     private func heardText(_ text: String, final: Bool, source: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, listenMode != "off" else { return }
+        guard !t.isEmpty, wantsToListen else { return }
         // Don't send our own voice back: skip while speaking and just after.
         if speaking || Date() < quietUntil { return }
-        heard = t
-        socket.send(type: "speech", payload: ["text": t, "final": final, "seq": seq, "source": source])
+        lastWordsAt = Date()
+        lastHeard = t
+        onSpeech?(t, final, source)
         if final { seq += 1 }
     }
 
-    private func phoneSpeechAllowed() async -> Bool {
-        let speechOK: Bool = await withCheckedContinuation { c in
-            SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0 == .authorized) }
+    var speechSeq: Int { seq }
+
+    // MARK: Phone recognizer
+
+    /// Speech recognition and the microphone on the iPhone. Asks only when `ask`.
+    func phoneSpeechAllowed(ask: Bool) async -> Bool {
+        var speech = SFSpeechRecognizer.authorizationStatus()
+        if speech == .notDetermined && ask {
+            speech = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
         }
-        let micOK = await AVAudioApplication.requestRecordPermission()
-        return speechOK && micOK && (recognizer?.isAvailable ?? false)
+        var mic = AVAudioApplication.shared.recordPermission == .granted
+        if AVAudioApplication.shared.recordPermission == .undetermined && ask {
+            mic = await AVAudioApplication.requestRecordPermission()
+        }
+        return speech == .authorized && mic && (recognizer?.isAvailable ?? false)
+    }
+
+    func phoneSpeechPermission() -> PermissionState {
+        let speech = SFSpeechRecognizer.authorizationStatus()
+        let mic = AVAudioApplication.shared.recordPermission
+        if speech == .authorized && mic == .granted { return .granted }
+        if speech == .denied || speech == .restricted || mic == .denied { return .denied }
+        return .notAsked
+    }
+
+    func refreshEars() async {
+        if glassesSpeech == nil {
+            ears = await phoneSpeechAllowed(ask: false) ? .phone : .none
+            onCapabilities?()
+        }
     }
 
     private func startPhoneRecognizer() {
@@ -411,16 +530,21 @@ final class VoiceController: NSObject, ObservableObject {
 
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else {
+            problem = "The iPhone microphone isn't available right now."
+            return
+        }
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
             req.append(buffer)
         }
         engine.prepare()
         do { try engine.start() } catch {
-            problem = "Phone microphone: \(error.localizedDescription)"
+            problem = "iPhone microphone: \(error.localizedDescription)"
             stopPhoneRecognizer()
             return
         }
+        markListenStart()
         recognitionGen += 1
         let gen = recognitionGen
         recognition = recognizer.recognitionTask(with: req) { [weak self] result, error in
@@ -428,7 +552,7 @@ final class VoiceController: NSObject, ObservableObject {
             let isFinal = result?.isFinal ?? false
             let failed = error != nil
             Task { @MainActor in
-                // A cancelled task still calls back once; ignore anything but the current one.
+                // A cancelled task still calls back once; ignore all but the current one.
                 guard let self, gen == self.recognitionGen else { return }
                 self.phoneResult(text, isFinal: isFinal, failed: failed)
             }
@@ -440,7 +564,7 @@ final class VoiceController: NSObject, ObservableObject {
             phoneText = text
             heardText(text, final: isFinal, source: "phone")
             // The phone recognizer rarely says "final" by itself. A short pause ends
-            // the utterance here; the conductor still decides when you are done.
+            // the utterance here; the conductor still decides when you're done.
             endpointTask?.cancel()
             if !isFinal {
                 endpointTask = Task { [weak self] in
@@ -458,13 +582,13 @@ final class VoiceController: NSObject, ObservableObject {
     }
 
     private func restartPhoneRecognizer() {
-        stopPhoneRecognizer(keepAudio: true)
-        if listenMode == "command" || listenMode == "dictation", glassesSpeech == nil {
+        stopPhoneRecognizer()
+        if wantsToListen, glassesSpeech == nil, ears == .phone, !speaking {
             startPhoneRecognizer()
         }
     }
 
-    private func stopPhoneRecognizer(keepAudio: Bool = false) {
+    private func stopPhoneRecognizer() {
         recognitionGen += 1
         endpointTask?.cancel()
         endpointTask = nil
@@ -477,16 +601,24 @@ final class VoiceController: NSObject, ObservableObject {
         phoneText = ""
     }
 
-    /// Listening on the phone's recognizer needs the Bluetooth call profile (HFP).
-    /// It is lower quality and uses more glasses battery, so it is on only while
-    /// listening; otherwise speech plays over the normal media profile.
+    // MARK: Audio session
+
+    /// Listening on the iPhone's recognizer needs the Bluetooth call profile
+    /// (HFP). It's lower quality, uses more glasses battery, and on some
+    /// iPhones (iOS 26, iPhone 17) speech over HFP can be silent, so it's on
+    /// only while the phone listens. Spoken lines always play over the normal
+    /// media profile: listening pauses while the app speaks.
     private func useAudio(listening: Bool) {
         let s = AVAudioSession.sharedInstance()
         audioListening = listening
         do {
             if listening {
                 var opts: AVAudioSession.CategoryOptions = [.duckOthers]
-                if #available(iOS 26.0, *) { opts.insert(.allowBluetoothHFP) } else { opts.insert(.allowBluetooth) }
+                if #available(iOS 26.0, *) {
+                    opts.insert(.allowBluetoothHFP)
+                } else {
+                    opts.insert(AVAudioSession.CategoryOptions(rawValue: 0x4)) // allowBluetooth
+                }
                 try s.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
                 try s.setActive(true)
             } else {
@@ -498,10 +630,6 @@ final class VoiceController: NSObject, ObservableObject {
         }
     }
 
-    private var audioListening = false
-    private var releaseTask: Task<Void, Never>?
-
-    /// Turns the audio session on for a spoken line or a tone.
     private func holdAudio() {
         releaseTask?.cancel()
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -520,34 +648,49 @@ final class VoiceController: NSObject, ObservableObject {
     // MARK: Speaking
 
     func say(_ text: String, interrupt: Bool = true) {
-        guard !text.isEmpty else { return }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
         if interrupt, synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
-        lastSaid = text
-        let u = AVSpeechUtterance(string: text)
-        u.rate = 0.52
-        u.voice = Self.voice
+        if audioListening {
+            // Never speak over HFP: pause the phone recognizer and switch to media audio.
+            stopPhoneRecognizer()
+            resumePhoneAfterSpeech = true
+            useAudio(listening: false)
+        }
+        lastSaid = t
+        let u = AVSpeechUtterance(string: t)
+        u.rate = VoiceSettings.rate
+        u.voice = VoiceSettings.voice
         speaking = true
         holdAudio()
         synth.speak(u)
     }
 
-    private static let voice: AVSpeechSynthesisVoice? = {
-        let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "en-US" }
-        return en.first { $0.quality == .premium } ?? en.first { $0.quality == .enhanced }
-            ?? AVSpeechSynthesisVoice(language: "en-US")
-    }()
+    func stopSpeaking() {
+        if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+    }
 
     fileprivate func finishedSpeaking() {
-        if !synth.isSpeaking {
-            speaking = false
-            quietUntil = Date().addingTimeInterval(0.4)
-            if !audioListening { releaseAudioSoon() }
+        guard !synth.isSpeaking else { return }
+        speaking = false
+        quietUntil = Date().addingTimeInterval(0.4)
+        if resumePhoneAfterSpeech {
+            resumePhoneAfterSpeech = false
+            if wantsToListen, ears == .phone, glassesSpeech == nil {
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard let self, !self.speaking else { return }
+                    self.startPhoneRecognizer()
+                }
+                return
+            }
         }
+        if !audioListening { releaseAudioSoon() }
     }
 
     // MARK: Tones
 
-    private func chime(_ name: String) {
+    func chime(_ name: String) {
         if chimes[name] == nil, let data = Tones.wav(for: name) {
             chimes[name] = try? AVAudioPlayer(data: data)
         }
@@ -556,18 +699,6 @@ final class VoiceController: NSObject, ObservableObject {
         p.currentTime = 0
         p.play()
         if !audioListening, !speaking { releaseAudioSoon() }
-    }
-
-    // MARK: Notifications
-
-    private func notify(title: String, body: String, onlyIfBackground: Bool) {
-        if onlyIfBackground, UIApplication.shared.applicationState == .active { return }
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
     }
 }
 
@@ -581,48 +712,32 @@ extension VoiceController: AVSpeechSynthesizerDelegate {
     }
 }
 
-/// Short generated tones, so no sound files ship with the app.
-enum Tones {
-    /// (frequency Hz, milliseconds) steps; 0 Hz is a gap.
-    static let patterns: [String: [(Double, Int)]] = [
-        "wake": [(660, 90), (0, 30), (880, 120)],
-        "start": [(880, 120)],
-        "listen": [(990, 70)],
-        "shutter": [(1500, 35), (0, 25), (1100, 35)],
-        "done": [(880, 90), (0, 30), (660, 120)],
-        "ok": [(740, 70), (0, 50), (740, 70)],
-        "attention": [(880, 70), (0, 50), (880, 70), (0, 50), (1175, 140)],
-        "error": [(330, 140), (0, 40), (262, 220)],
-        "end": [(660, 90), (0, 30), (440, 160)],
-        "sleep": [(523, 100), (0, 30), (392, 180)],
-    ]
+/// The spoken voice and speed, from Settings.
+enum VoiceSettings {
+    static let voiceKey = "voiceIdentifier"
+    static let rateKey = "voiceRate"
 
-    static func wav(for name: String) -> Data? {
-        guard let steps = patterns[name] else { return nil }
-        let rate = 22_050
-        var samples: [Int16] = []
-        for (freq, ms) in steps {
-            let n = rate * ms / 1000
-            let fade = max(1, min(n / 4, rate / 200))
-            for i in 0..<n {
-                var v = 0.0
-                if freq > 0 {
-                    let env = Double(min(i, n - 1 - i, fade)) / Double(fade)
-                    v = sin(2 * Double.pi * freq * Double(i) / Double(rate)) * 0.35 * min(env, 1)
-                }
-                samples.append(Int16(v * Double(Int16.max)))
-            }
+    static var rate: Float {
+        let r = UserDefaults.standard.object(forKey: rateKey) as? Double ?? 0.52
+        return Float(min(max(r, 0.3), 0.65))
+    }
+
+    static var voice: AVSpeechSynthesisVoice? {
+        if let id = UserDefaults.standard.string(forKey: voiceKey), let v = AVSpeechSynthesisVoice(identifier: id) {
+            return v
         }
-        var d = Data()
-        func put32(_ x: UInt32) { var le = x.littleEndian; d.append(Data(bytes: &le, count: 4)) }
-        func put16(_ x: UInt16) { var le = x.littleEndian; d.append(Data(bytes: &le, count: 2)) }
-        let bytes = UInt32(samples.count * 2)
-        d.append(contentsOf: Array("RIFF".utf8)); put32(36 + bytes)
-        d.append(contentsOf: Array("WAVE".utf8))
-        d.append(contentsOf: Array("fmt ".utf8)); put32(16); put16(1); put16(1)
-        put32(UInt32(rate)); put32(UInt32(rate * 2)); put16(2); put16(16)
-        d.append(contentsOf: Array("data".utf8)); put32(bytes)
-        samples.withUnsafeBytes { d.append(contentsOf: $0) }
-        return d
+        return defaultVoice
+    }
+
+    static let defaultVoice: AVSpeechSynthesisVoice? = {
+        let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "en-US" }
+        return en.first { $0.quality == .premium } ?? en.first { $0.quality == .enhanced }
+            ?? AVSpeechSynthesisVoice(language: "en-US")
+    }()
+
+    static var choices: [AVSpeechSynthesisVoice] {
+        AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix("en") }
+            .sorted { ($0.quality.rawValue, $0.name) > ($1.quality.rawValue, $1.name) }
     }
 }

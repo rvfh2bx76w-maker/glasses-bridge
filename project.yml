@@ -7,6 +7,8 @@ packages:
   MetaWearablesDAT:
     url: https://github.com/facebook/meta-wearables-dat-ios
     exactVersion: 1.1.1
+  BridgeCore:
+    path: BridgeCore
 targets:
   GlassesBridge:
     type: application
@@ -33,3 +35,5 @@ targets:
         product: MWDATInputs
       - package: MetaWearablesDAT
         product: MWDATSpeech
+      - package: BridgeCore
+        product: BridgeCore
