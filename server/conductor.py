@@ -129,6 +129,16 @@ class Conductor:
             msg_type = "job.submit"
         else:
             body, msg_type = payload, "job.decision"
+            edits = payload.get("edits") or {}
+            if edits.get("photos") and isinstance(edits["photos"][0], (bytes, bytearray)):
+                folder = DATA / (time.strftime("%Y%m%d-%H%M%S") + "-retake")
+                folder.mkdir(parents=True, exist_ok=True)
+                enc = []
+                for i, jpg in enumerate(edits["photos"], 1):
+                    name = f"glasses-{i:02d}.jpg"
+                    (folder / name).write_bytes(jpg)
+                    enc.append({"name": name, "data_b64": base64.b64encode(jpg).decode()})
+                body = {**payload, "edits": {**edits, "photos": enc}}
         log(f"{module} {msg_type} {'photos=%d' % len(body.get('photos', [])) if msg_type == 'job.submit' else body.get('decision')}")
         ok, reply = await loop.run_in_executor(None, post, mod.get("endpoint"), msg_type, body)
         log(f"{module} <- {reply.get('type') if ok else 'error'} "

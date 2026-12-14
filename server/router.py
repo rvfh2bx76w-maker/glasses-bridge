@@ -76,6 +76,8 @@ def run(module: str, job: str, messages: list, **kw):
 INTENT_PROMPT = """You turn one spoken sentence into a command for a {title} draft that is waiting for a decision.
 Allowed intents: {allowed}. "edit" needs an "edits" object using only these keys: price (number), title (string),
 condition (string), shipping_mode ("free"|"buyer"|"pickup"), answer (string).
+Set title only when he says to change or call the title something. Anything else he adds about the item
+(what's included, a flaw) goes in "answer" as his own words.
 Reply with JSON only, for example {{"intent":"edit","edits":{{"price":45}}}} or {{"intent":"go"}}.
 If the sentence is none of these, reply {{"intent":"unknown"}}."""
 

@@ -50,6 +50,7 @@ class Session:
         self.last_speech_at, self.work_started, self.beats = None, None, 0
         self.consumed_seq = None
         self.pending_edit = None
+        self.retake = False         # capturing replacement photos for an open job
 
     def mod(self):
         return self.modules.get(self.module or "", {})
@@ -310,6 +311,8 @@ class Session:
                 if len(self.photos) < need:
                     return self.say(f"I have {len(self.photos)}. {self.mod().get('title')} needs at least {need}. "
                                     f"Take {need - len(self.photos)} more.")
+                if self.retake:
+                    return self._send_retake()
                 return self._to_describe()
             return
         if ph == "describe":
@@ -335,6 +338,8 @@ class Session:
             return
         if ph == "failed" and verb == "retry":
             return self._submit()
+        if ph == "readback" and verb == "retake":
+            return self._start_retake()
         if ph == "readback":
             if verb == "go":
                 rb = self.readback or {}
@@ -389,6 +394,8 @@ class Session:
                 return self._decision("edit", ed)
             opt = intents.pick_option(text, rb.get("options") or [])
             if opt:
+                if intents.command(opt, {"retake"}) == "retake":   # "Retake photos" picked by number
+                    return self._start_retake()
                 return self._decision("edit", {"answer": opt})
             if rb.get("question"):
                 return self._decision("edit", {"answer": text})
@@ -484,6 +491,24 @@ class Session:
         self.timer(self.s.send_grace, "send")
         self.state()
 
+    def _start_retake(self):
+        """New photos for the open job (the module asked for them, or he wants better ones)."""
+        p = self.mod().get("photos", {})
+        self.photos, self.retake = [], True
+        self.phase = "capture"
+        self.emit("stream", on=True)
+        self.chime("start")
+        self.say(f"Retake. Take {p.get('min', 1)} to {p.get('max', 8)} new photos, then say done.")
+        self.listen(LISTEN_CMD)
+        self.timer(self.s.capture_nudge, "capture_nudge")
+        self.state()
+
+    def _send_retake(self):
+        self.emit("stream", on=False)
+        self.chime("ok")
+        photos, self.retake = list(self.photos), False
+        self._decision("edit", {"photos": photos})
+
     def _submit(self):
         m = self.mod()
         payload = {"photos": list(self.photos), "transcript": " ".join(self.text_parts).strip()}
@@ -504,7 +529,9 @@ class Session:
         self.phase = "working"
         self.work_started, self.beats = self.clock(), 0
         self.timer(self.s.heartbeat_first, "heartbeat")
-        if decision == "edit":
+        if decision == "edit" and edits and "photos" in edits:
+            self.say(f"Sending {len(edits['photos'])} new photos.", interrupt=False)
+        elif decision == "edit":
             what = ", ".join(f"{k} {v}" for k, v in edits.items()) if edits else "that"
             self.say(f"Updating: {what}.", interrupt=False)
         elif decision == "go":

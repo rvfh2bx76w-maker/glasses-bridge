@@ -241,6 +241,24 @@ class FlowTests(unittest.TestCase):
         _, calls = self.step()
         self.assertEqual(calls[0][0], "submit")
 
+    def test_retake_sends_new_photos(self):
+        self.to_readback(question="4 of the 7 photos are too blurry. Can you retake them?", options=["Retake photos"])
+        self.s.on_speech("retake", True, 10)
+        out, calls = self.step()
+        self.assertEqual(self.s.phase, "capture")
+        self.assertIn("stream", kinds(out))
+        for _ in range(3):
+            self.s.on_cmd("photo"); self.s.on_photo(b"new")
+        self.step()
+        self.s.on_speech("done", True, 11)
+        out, calls = self.step()
+        self.assertEqual(calls[-1][0], "decision")
+        p = calls[-1][2]
+        self.assertEqual(p["decision"], "edit")
+        self.assertEqual(p["edits"]["photos"], [b"new"] * 3)
+        self.assertEqual(p["job_id"], "J1")
+        self.assertFalse(self.s.retake)
+
     def test_back_cancels(self):
         self.s.on_cmd("module", "list-it"); self.step()
         self.s.on_input("back")

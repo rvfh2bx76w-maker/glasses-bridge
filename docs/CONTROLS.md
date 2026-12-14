@@ -33,6 +33,7 @@ It reads the title, suggested price and anything it needs from you, then waits.
 | "go" | Asks "Mark this listing ready to post? Say yes to confirm." Only a spoken yes counts. With no eBay token set, ready means ready, never posted |
 | "change the price to 45", "price forty five", "title …", "condition used", "free shipping" | Edits the draft and reads it back |
 | "the second one" | Answers its question from the options it read |
+| "retake" (or "new photos", "more photos") | Camera back on. Take new photos, say "done", and it re-runs the draft with them. No new description needed |
 | "repeat", or press capture once, or swipe | Reads it again |
 | "stop" | Keeps the draft, nothing posted |
 | "later", or no answer for 90 seconds | Parks it and sends an iPhone notification. A later wake resumes it |

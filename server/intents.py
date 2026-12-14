@@ -23,6 +23,8 @@ COMMANDS = {
     "stop": ["stop", "scrap it", "discard", "throw it away", "drop it", "don't post", "do not post", "don't print"],
     "yes": ["yes", "yeah", "yep", "yup", "confirm", "do it", "correct", "sure", "affirmative", "yes please"],
     "no": ["no", "nope", "negative", "no thanks"],
+    "retake": ["retake", "retake photos", "retake the photos", "new photos", "take new photos", "redo the photos",
+               "redo photos", "more photos", "add photos", "take more photos", "reshoot"],
     "more": ["add more", "wait", "hold on", "one more thing", "more"],
     "done": ["done", "that's it", "thats it", "that is it", "finished", "i'm done", "im done", "over",
              "all done", "that's all", "thats all", "that's everything", "end"],
