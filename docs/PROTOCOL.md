@@ -78,3 +78,10 @@ decision is made by `server/flow.py`. Commands and the cheat sheet: docs/CONTROL
 The conductor calls modules over HTTP with the hub contract (`job.submit` ->
 `job.readback`, `job.decision` -> `job.status`/`job.readback`). Module endpoints are
 in `server/modules.json`; models for free-form speech are in `server/models.json`.
+
+Module options beyond the endpoint: `auth: {"bearer_vault": NAME}` sends
+`Authorization: Bearer <vault secret NAME>` (from secrets-vault-client, cached 10 minutes,
+never logged); `photos.max: 0` makes a voice-only module (no camera, straight to describe);
+`edits: "free_text"` sends whatever he says at the readback as `{"answer": text}`;
+`start_say` and `stop_say` replace the spoken start and stop lines. The concierge module
+(SPG `/api/v1/concierge/hub`) uses all of them.

@@ -241,8 +241,9 @@ class Session:
             self.listen(LISTEN_CMD)
         elif kind == "decision" and self.pending_edit == "stop":
             self.chime("end")
-            self.say("Stopped. Nothing was posted.")
-            self._finish(f"{self.mod().get('title')}: stopped. Nothing was posted.")
+            stop_say = self.mod().get("stop_say", "Stopped. Nothing was posted.")
+            self.say(stop_say)
+            self._finish(f"{self.mod().get('title')}: {stop_say}")
             return
         elif status in ("ready", "posted", "printing", "queued", "done"):
             self.chime("done")
@@ -434,6 +435,8 @@ class Session:
             rb = self.readback or {}
             if cmd and cmd != "more":
                 return self._verb(cmd)
+            if self.mod().get("edits") == "free_text":
+                return self._decision("edit", {"answer": text})
             ed = intents.edit(text)
             if ed:
                 return self._decision("edit", ed)
@@ -493,6 +496,14 @@ class Session:
         self._reset()
         self.photos = keep_photos
         self.module, self.phase = mid, "capture"
+        if not m.get("photos", {}).get("max", 8):
+            # A voice-only module (the concierge): no photos, straight to "tell me what to do".
+            if not quiet:
+                first = mid not in self.help_given
+                self.help_given.add(mid)
+                self.say(m.get("start_say") or f"{m.get('title')}. Tell me what to do. Say done when finished."
+                         if first else f"{m.get('title')}. Go ahead.")
+            return self._to_describe(announce=False)
         self.emit("stream", on=True)
         self.chime("start")
         if not quiet:
@@ -539,6 +550,8 @@ class Session:
     def _start_retake(self):
         """New photos for the open job (the module asked for them, or he wants better ones)."""
         p = self.mod().get("photos", {})
+        if not p.get("max", 8):
+            return self.say(f"{self.mod().get('title')} doesn't use photos. Tell me what to change, or say go or stop.")
         self.photos, self.retake = [], True
         self.phase = "capture"
         self.emit("stream", on=True)

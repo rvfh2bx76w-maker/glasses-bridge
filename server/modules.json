@@ -22,5 +22,20 @@
     "working_say": "Working on the part: checking your measurements and the design. I'll read it back before anything prints.",
     "readback_hint": "Say go to send it to the printer, change a measurement, stop, or later.",
     "go_confirm": "Send this part to the printer? Say yes to confirm."
+  },
+  "concierge": {
+    "title": "Concierge",
+    "say": "concierge",
+    "phrases": ["concierge", "ask concierge", "do this for me", "handle this for me", "take care of this"],
+    "endpoint": "http://127.0.0.1:8780/api/v1/concierge/hub",
+    "auth": {"bearer_vault": "SPG_API_TOKEN"},
+    "photos": {"min": 0, "max": 0},
+    "needs_transcript": true,
+    "edits": "free_text",
+    "start_say": "Concierge. Tell me what you want done, like cancel my gym membership or email the landlord. Say done when finished.",
+    "working_say": "Drafting it. I'll read you exactly what I'll do before anything is sent.",
+    "readback_hint": "Say go to approve exactly this, tell me what to change, or say stop.",
+    "go_confirm": "Approve exactly what I just read? Nothing else will be sent. Say yes to confirm.",
+    "stop_say": "Stopped. Nothing was sent."
   }
 }
