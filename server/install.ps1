@@ -4,7 +4,6 @@
 #
 # What it does:
 #   1. Optionally moves the repo to a tag or branch (-Ref). server\config.json is never touched.
-#      The new code is used from the next run: after -Ref, run the installer once more.
 #   2. Registers ONE scheduled task, "GlassesBridge", running bridge.py on 127.0.0.1:8796:
 #      starts at boot (if allowed) and at logon, re-checks every 2 minutes (a second copy
 #      never starts), and restarts after a crash.
@@ -31,6 +30,9 @@ if ($Ref) {
     & $git -C $repo checkout --quiet --detach $Ref
     if ($LASTEXITCODE) { throw "git checkout $Ref failed" }
     Say "code at $Ref ($(& $git -C $repo rev-parse --short HEAD))"
+    # PowerShell already loaded the old copy of this file; run the new one.
+    & (Join-Path $server "install.ps1") -NoRestart:$NoRestart
+    exit $LASTEXITCODE
 }
 $cfg = Join-Path $server "config.json"
 if (-not (Test-Path $cfg)) {
