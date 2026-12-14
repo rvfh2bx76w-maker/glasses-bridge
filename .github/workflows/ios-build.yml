@@ -83,4 +83,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" GlassesBridge.ipa --title "$GITHUB_REF_NAME" --notes "Unsigned build. Sign and install with Sideloadly."
+        run: gh release create "$GITHUB_REF_NAME" GlassesBridge.ipa --title "$GITHUB_REF_NAME" --notes "Unsigned build. Import it in iloader to sign and install."
