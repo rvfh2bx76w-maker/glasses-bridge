@@ -155,7 +155,11 @@ def test_list_it_job_timeline(svc):
         await c.expect(lambda m: m["type"] == "state" and m["payload"]["phase"] == "choose", 5, seen)
         await c.send("speech", {"text": "list it", "final": True, "seq": 1})
         await c.expect(lambda m: m["type"] == "state" and m["payload"]["phase"] == "capture", 5, seen)
-        jpg = (testkit.HERE / "tests" / "data" / "tiny.jpg").read_bytes()
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (200, 40, 40)).save(buf, "JPEG")
+        jpg = buf.getvalue()
         for _ in range(3):
             await c.send_binary(3, jpg, flags=1)
         await c.expect(lambda m: m["type"] == "state" and m["payload"].get("photos") == 3, 5, seen)
