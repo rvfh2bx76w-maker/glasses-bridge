@@ -6,6 +6,7 @@
   GET  /jobs.json      the job history (jobs.py);  /jobs/<id>/<file>  job pictures
   GET  /               live page (picture, Read screen);  /conductor  control traffic
   GET  /logs.txt       newest lines of data/bridge.log
+  GET  /desk/state.json, POST /desk/cmd   the SPG Glasses tab (desk.py)
 
 Listens on 127.0.0.1:8796 (config.json). `tailscale serve` publishes that port on the
 tailnet and adds the caller's Tailscale login, which must be in allowed_logins.
@@ -16,15 +17,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import logutil, wsproto, receiver, conductor, jobs  # noqa: E402
+import logutil, wsproto, receiver, conductor, jobs, desk  # noqa: E402
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 CONFIG = receiver.CONFIG
 HOST = os.environ.get("GB_HOST", CONFIG.get("host", "127.0.0.1"))
 PORT = int(os.environ.get("GB_PORT", CONFIG.get("port", 8796)))
 ALLOWED = receiver.ALLOWED
 DATA = logutil.data_dir()
 STARTED = time.time()
+DESK_ORIGINS = desk.origins(CONFIG)
 
 
 def log(msg):
@@ -40,17 +42,32 @@ def speakable(text, limit=420):
     return cut + ". That's the start. The full text is on your phone."
 
 
-async def http(writer, code, ctype, body):
+async def http(writer, code, ctype, body, extra=None):
     b = body.encode() if isinstance(body, str) else body
-    reason = {200: "OK", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed"}.get(code, "OK")
+    reason = {200: "OK", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
+              405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large"}.get(code, "OK")
+    more = "".join(f"{k}: {v}\r\n" for k, v in (extra or {}).items())
     try:
         writer.write(f"HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(b)}\r\n"
-                     "Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + b)
+                     f"Cache-Control: no-store\r\n{more}Connection: close\r\n\r\n".encode() + b)
         await writer.drain()
     except (ConnectionError, RuntimeError):
         pass
     finally:
         writer.close()
+
+
+async def read_body(reader, headers, limit):
+    """The request body, or None when it is bigger than limit."""
+    try:
+        n = int(headers.get("content-length") or 0)
+    except ValueError:
+        n = 0
+    if n > limit:
+        return None
+    if n <= 0:
+        return b""
+    return await asyncio.wait_for(reader.readexactly(n), 10)
 
 
 class Bridge:
@@ -147,6 +164,9 @@ class Bridge:
             return
         method, path, headers = req
         p = path.split("?")[0]
+        cors = desk.cors_headers(headers.get("origin"), DESK_ORIGINS)
+        if method == "OPTIONS":   # a browser's preflight; it never carries a login, so answer it here
+            return await http(writer, 204 if cors else 403, "text/plain", "", cors)
         # Believed only when the connection is Tailscale's own serve proxy (ts_peer.py): any
         # other program on EVO-X1 can reach 127.0.0.1:8796 and write this header itself.
         login = receiver.login_of(writer, headers)
@@ -157,6 +177,11 @@ class Bridge:
             if not ok:
                 log(f"refused {p} from login={login or '-'}")
                 return await http(writer, 403, "text/plain", "This Tailscale login isn't allowed.\n")
+            if p == "/desk/state.json":
+                return await http(writer, 200, "application/json",
+                                  json.dumps(self.desk_state(), ensure_ascii=False, default=str), cors)
+            if p == "/desk/cmd":
+                return await self.desk_cmd(reader, writer, method, headers, login, cors)
             if p in ("/control", "/control/status.json", "/conductor"):
                 return await self.c.route(reader, writer, method, path, headers, login)
             if p == "/jobs.json":
@@ -167,14 +192,14 @@ class Bridge:
                     except ValueError:
                         pass
                 return await http(writer, 200, "application/json",
-                                  json.dumps({"jobs": self.book.list(limit)}, ensure_ascii=False))
+                                  json.dumps({"jobs": self.book.list(limit)}, ensure_ascii=False), cors)
             if p.startswith("/jobs/"):
                 parts = p.split("/")
                 f = self.book.file(parts[2], parts[3]) if len(parts) == 4 else None
                 if f is None:
                     return await http(writer, 404, "text/plain", "not found")
                 ctype = "image/png" if f.suffix == ".png" else "image/jpeg"
-                return await http(writer, 200, ctype, f.read_bytes())
+                return await http(writer, 200, ctype, f.read_bytes(), cors)
             if p == "/logs.txt":
                 return await http(writer, 200, "text/plain; charset=utf-8", "\n".join(logutil.tail(200)))
             await receiver.route(reader, writer, method, path, headers, login)
@@ -184,6 +209,53 @@ class Bridge:
                 writer.close()
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------ desk (SPG Glasses tab)
+    def desk_state(self, limit=20):
+        s = self.c.session
+        sess = receiver.current["sess"]
+        age = round(time.time() - sess.last_frame, 1) if sess and sess.last_frame else None
+        hello = self.c.phone or {}
+        caps = hello.get("capabilities") or {}
+        return {"version": VERSION, "at": time.time(),
+                "phone": {"control": self.c.writer is not None, "media": sess is not None,
+                          "app_version": hello.get("version"), "signing_expires": caps.get("signing_expires")},
+                "video": {"streaming": age is not None and age < 3, "last_frame_age_s": age},
+                "phase": s.phase, "module": s.module, "photos": len(s.photos),
+                "readback": s.readback, "parked": bool(s.parked), "last_said": s.last_said,
+                "modules": self.welcome()["modules"],
+                "screen": {k: receiver.SCREEN.get(k) for k in ("state", "id", "text", "error")},
+                "jobs": self.book.list(limit)}
+
+    async def desk_cmd(self, reader, writer, method, headers, login, cors):
+        def answer(code, **body):
+            return http(writer, code, "application/json", json.dumps(body, ensure_ascii=False, default=str), cors)
+        if method != "POST":
+            return await answer(405, ok=False, error="Use POST.")
+        if headers.get("origin") and not cors:
+            log(f"desk: refused a command from origin {headers.get('origin')[:80]}")
+            return await answer(403, ok=False, error="This page can't send commands to the glasses.")
+        body = await read_body(reader, headers, desk.MAX_BODY)
+        if body is None:
+            return await answer(413, ok=False, error="That's too much for one command.")
+        try:
+            kind, value = desk.parse(body, self.c.session.modules)
+        except ValueError as e:
+            return await answer(400, ok=False, error=str(e))
+        if kind == "say":
+            if self.c.writer is None:
+                return await answer(409, ok=False, error="The phone isn't connected, so the glasses can't speak.")
+            await self.c.send("say", {"text": value, "interrupt": True})
+        elif kind == "read-screen":
+            if receiver.current["sess"] is None:
+                return await answer(409, ok=False, error="The video link isn't connected. Start video on the phone first.")
+            asyncio.get_running_loop().create_task(self.read_screen())
+        else:
+            await self.c.on_text(json.dumps(value).encode())
+        log(f"desk {kind} {json.dumps(value)[:120] if value else ''} from {login}")
+        s = self.c.session
+        return await answer(200, ok=True, phase=s.phase, module=s.module, readback=s.readback,
+                            last_said=s.last_said)
 
     # ------------------------------------------------------------------ upkeep
     async def upkeep(self):

@@ -38,7 +38,7 @@ and ethanpaschkes/meta-glasses-voice-bridge (registration and photo flow).
 
 One service, `server/bridge.py`, on 127.0.0.1:8796 (published on the tailnet as
 `https://evo-x1.<tailnet>.ts.net:8796`). It carries the video link (`/glasses`),
-the controls link (`/control`), saved jobs (`/jobs.json`), `/health` and `/logs.txt`.
+the controls link (`/control`), saved jobs (`/jobs.json`), `/health`, `/logs.txt`, and the desk API for SPG's Glasses tab (`/desk/state.json`, `POST /desk/cmd`).
 Install or update with one command (safe to rerun):
 
 ```
