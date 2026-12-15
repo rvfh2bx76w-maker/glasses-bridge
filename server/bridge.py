@@ -247,7 +247,7 @@ class Bridge:
                 "video": {"streaming": age is not None and age < 3, "last_frame_age_s": age},
                 "phase": s.phase, "module": s.module, "photos": len(s.photos),
                 "readback": s.readback, "parked": bool(s.parked), "last_said": s.last_said,
-                "waiting": self.book.needs(),
+                "current": self.book.current, "waiting": self.book.needs(),
                 "modules": self.welcome()["modules"],
                 "screen": {k: receiver.SCREEN.get(k) for k in ("state", "id", "text", "error")},
                 "jobs": self.book.list(limit)}

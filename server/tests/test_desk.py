@@ -137,6 +137,7 @@ def test_desk_finishes_a_glasses_job(svc):
         assert st["phone"]["app_version"] == "0.4.1" and st["phone"]["signing_expires"] == 1.9e9
         assert st["jobs"][0]["status"] == "waiting" and st["jobs"][0]["module"] == "list-it"
         assert [w["id"] for w in st["waiting"]] == [st["jobs"][0]["id"]]
+        assert st["current"] == st["jobs"][0]["id"]
         summary = svc.dir / "data" / "desk_summary.json"
         for _ in range(40):
             sm = json.loads(summary.read_text()) if summary.exists() else {}
