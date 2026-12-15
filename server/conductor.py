@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import wsproto, flow, router, logutil, ts_peer  # noqa: E402
+import wsproto, flow, router, logutil, ts_peer, makepart  # noqa: E402
 
 ROOT = HERE.parent
 DATA = logutil.data_dir() / "conductor"
@@ -76,6 +76,7 @@ class Conductor:
         self.observe = None          # bridge: fn(direction, type, payload) for the job book
         self.on_read_screen = None   # bridge: async fn() started by cmd read-screen
         self.welcome = None          # bridge: fn() -> payload for the welcome message
+        self.adapters = {}           # module id -> adapter for modules without a one-call HTTP contract
 
     # ---------------------------------------------------------------- outbound
     async def dispatch(self):
@@ -133,6 +134,8 @@ class Conductor:
                 photos.append({"name": name, "data_b64": base64.b64encode(jpg).decode()})
             (folder / "transcript.txt").write_text(payload["transcript"], encoding="utf-8")
             body = {"photos": photos, "transcript": payload["transcript"], "hints": {"via": "glasses"}}
+            if payload.get("job_id"):
+                body["job_id"] = payload["job_id"]     # list-it answers a resend with the same job, not a second one
             msg_type = "job.submit"
         else:
             body, msg_type = payload, "job.decision"
@@ -148,7 +151,11 @@ class Conductor:
                 body = {**payload, "edits": {**edits, "photos": enc}}
         log(f"{module} {msg_type} {'photos=%d' % len(body.get('photos', [])) if msg_type == 'job.submit' else body.get('decision')}")
         headers = await loop.run_in_executor(None, auth_headers, mod)
-        ok, reply = await loop.run_in_executor(None, post, mod.get("endpoint"), msg_type, body, 900, headers)
+        adapter = self.adapter(module, mod, headers, loop)
+        if adapter:
+            ok, reply = await loop.run_in_executor(None, adapter.call, msg_type, body, 900)
+        else:
+            ok, reply = await loop.run_in_executor(None, post, mod.get("endpoint"), msg_type, body, 900, headers)
         log(f"{module} <- {reply.get('type') if ok else 'error'} "
             f"{(reply.get('payload') or {}).get('status') if ok else reply.get('error')}")
         if self.observe:
@@ -159,6 +166,42 @@ class Conductor:
         async with self.lock:
             self.session.on_job_result(kind, ok, reply)
             await self.dispatch()
+
+    def adapter(self, module, mod, headers, loop):
+        """make-a-part answers in steps (submit, then poll, then readback); its adapter hides that."""
+        if mod.get("adapter") != "makepart":
+            return None
+        ad = self.adapters.get(module)
+        if ad is None or ad.api.base != (mod.get("endpoint") or "").rstrip("/"):
+            def later(reply, module=module):
+                loop.call_soon_threadsafe(lambda: loop.create_task(self.on_module_event(module, reply)))
+            ad = self.adapters[module] = makepart.Adapter(mod, headers, later=later)
+        ad.api.headers = headers
+        return ad
+
+    async def on_module_event(self, module, reply):
+        """A module reported later on its own (printing, plate not clear, finished)."""
+        p = reply.get("payload") or {}
+        log(f"{module} later <- {reply.get('type')} {p.get('status') or p.get('state')}")
+        if self.observe:
+            try:
+                self.observe("in", "module.reply", {"ok": True, "reply": reply, "kind": "later"})
+            except Exception as e:
+                log(f"job book failed: {e!r}")
+        async with self.lock:
+            s = self.session
+            if s.module == module and s.job_id == p.get("job_id") and s.phase in ("readback", "confirm_go", "failed"):
+                s.on_job_result("decision", True, reply)
+                await self.dispatch()
+                return
+        title = self.session.modules.get(module, {}).get("title", module)
+        text = p.get("speech") or p.get("detail") or ""
+        if not text:
+            return
+        if reply.get("type") == "job.readback":
+            text += " Open it on the desk or your phone to answer."
+        await self.send("say", {"text": text, "interrupt": False})
+        await self.send("notify", {"title": title, "body": text[:200], "only_if_background": True})
 
     # ---------------------------------------------------------------- inbound
     async def on_text(self, data: bytes):

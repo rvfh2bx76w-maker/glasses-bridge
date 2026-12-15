@@ -16,12 +16,14 @@
     "title": "Make a part",
     "say": "make a part",
     "phrases": ["make a part", "print a part", "design a part", "make a part for"],
-    "endpoint": null,
+    "endpoint": "http://127.0.0.1:8790",
+    "adapter": "makepart",
     "photos": {"min": 1, "max": 6},
     "needs_transcript": true,
     "working_say": "Working on the part: checking your measurements and the design. I'll read it back before anything prints.",
-    "readback_hint": "Say go to send it to the printer, change a measurement, stop, or later.",
-    "go_confirm": "Send this part to the printer? Say yes to confirm."
+    "readback_hint": "Say go to send it to the printer, stop, or later. Size changes go on the make page on the desk.",
+    "go_confirm": "Send this part to the printer? Say yes to confirm.",
+    "stop_say": "Stopped. Nothing was printed."
   },
   "concierge": {
     "title": "Concierge",

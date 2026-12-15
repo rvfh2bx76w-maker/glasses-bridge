@@ -257,6 +257,7 @@ class Service:
         (self.dir / "config.json").write_text(json.dumps(cfg))
         mods = json.loads((HERE / "modules.json").read_text(encoding="utf-8"))
         mods["list-it"]["endpoint"] = f"http://127.0.0.1:{stub.port}/v1/messages"
+        mods["make-a-part"]["endpoint"] = None        # never reach a real make-a-part on port 8790
         (self.dir / "modules.json").write_text(json.dumps(mods))
         models = json.loads((HERE / "models.json").read_text(encoding="utf-8"))
         models["providers"] = {"estate": {"base": f"http://127.0.0.1:{stub.port}/v1", "timeout": 10}}
