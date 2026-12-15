@@ -38,8 +38,10 @@ Everything is on port 8796: `/glasses` (video), `/control` (controls), plus:
 | `/jobs.json?limit=50` | saved jobs, newest first (`id, module, title, status, started, updated, steps[], result`) |
 | `/jobs/<id>/<file>` | a job's photos and stacked screen pictures |
 | `/logs.txt` | the end of `data/bridge.log` |
-| `/desk/state.json` | for the SPG Glasses tab: phone link, video, phase, readback, live module, Read screen, newest 20 jobs |
+| `/desk/state.json` | for the SPG Glasses tab: phone link, video, phase, readback, live module, Read screen, jobs waiting on Mike (`waiting`), newest 20 jobs |
 | `POST /desk/cmd` | one action on the live job, the same path as a voice command: `{"action":"cmd","name":"go"}` (go, stop, later, cancel, repeat, status, done, undo, photo, wake), `{"action":"answer","text":"Use mine"}`, `{"action":"module","name":"list-it"}`, `{"action":"say","text":"…"}`, `{"action":"read-screen"}`. Browsers may call `/desk/*` only from `desk_origins` in config.json (default: SPG on EVO-X1); a POST with any other Origin gets 403. |
+
+`data/desk_summary.json` (written every few seconds while the bridge runs, `at` = epoch seconds): phone links, phase, live module and `waiting` jobs. SPG's Home reads it on EVO-X1 for "Needs you" and the Glasses tile.
 
 Status of a job: listening, capturing, describing, working, waiting, done, failed, stopped.
 Step kinds: heard, answer, photo, readback, asked, working, result, error, info.

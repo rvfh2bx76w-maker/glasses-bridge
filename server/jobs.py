@@ -81,6 +81,16 @@ class JobBook:
         out = sorted(self.jobs.values(), key=lambda j: j["started"], reverse=True)
         return [self.public(j) for j in out[:max(1, min(int(limit), KEEP_JOBS))]]
 
+    def needs(self):
+        """Jobs waiting on Mike that the glasses or the desk can still finish: the live job
+        at a readback, or one saved for later. Newest first."""
+        live = {self.current, *self.parked.values()} - {None}
+        out = [j for jid, j in self.jobs.items() if jid in live and j.get("status") == "waiting"]
+        out.sort(key=lambda j: j.get("updated") or "", reverse=True)
+        return [{"id": j["id"], "module": j["module"], "title": j.get("title"), "updated": j.get("updated"),
+                 "question": (j.get("question") or {}).get("text"),
+                 "result": (j.get("result") or {}).get("text")} for j in out]
+
     def file(self, jid, name):
         """Path of a job's picture, or None. Only plain names inside that job's folder."""
         if jid not in self.jobs or "/" in name or "\\" in name or name.startswith(".") or name == "job.json":

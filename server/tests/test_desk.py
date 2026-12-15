@@ -136,12 +136,22 @@ def test_desk_finishes_a_glasses_job(svc):
         assert st["phase"] == "readback" and "Blue mug" in st["readback"]["speech"]
         assert st["phone"]["app_version"] == "0.4.1" and st["phone"]["signing_expires"] == 1.9e9
         assert st["jobs"][0]["status"] == "waiting" and st["jobs"][0]["module"] == "list-it"
+        assert [w["id"] for w in st["waiting"]] == [st["jobs"][0]["id"]]
+        summary = svc.dir / "data" / "desk_summary.json"
+        for _ in range(40):
+            sm = json.loads(summary.read_text()) if summary.exists() else {}
+            if sm.get("waiting"):
+                break
+            await asyncio.sleep(0.1)
+        assert sm["phone"]["control"] is True and sm["waiting"][0]["module"] == "list-it" and sm["at"] > 0
 
         r = await cmd({"action": "cmd", "name": "go"})
         assert r["phase"] == "confirm_go"
         await cmd({"action": "answer", "text": "yes"})
         done = await c.expect(lambda m: m["type"] == "job" and m["payload"]["status"] == "done", 15, seen)
         assert "Ready to post" in done["payload"]["result"]["text"]
+        st = json.loads((await request(svc.port, "GET", "/desk/state.json", origin=SPG))[2])
+        assert st["waiting"] == [] and st["phase"] == "idle"
 
         await cmd({"action": "say", "text": "Desk says hello"})
         await c.expect(lambda m: m["type"] == "say" and m["payload"]["text"] == "Desk says hello", 5, seen)

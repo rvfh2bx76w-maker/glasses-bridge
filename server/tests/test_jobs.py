@@ -66,3 +66,18 @@ def test_splitter_handles_streams_without_delimiters(tmp_path):
     _, with_aud = testkit.access_units(clip)
     _, without = testkit.access_units(plain)
     assert len(with_aud) == len(without) == 45
+
+
+def test_needs_lists_live_and_parked_waiting_jobs(tmp_path):
+    b = jobs.JobBook(tmp_path, titles={"list-it": "List it", "make-a-part": "Make a part"})
+    b.observe("out", "state", st("capture"))
+    b.observe("out", "state", st("readback", job_id="J1", question="Use your size or the published one?"))
+    [n] = b.needs()
+    assert n["module"] == "list-it" and n["question"].startswith("Use your size")
+    b.observe("out", "state", st("idle", parked=True))           # "later": saved, still his to finish
+    assert [x["module"] for x in b.needs()] == ["list-it"]
+    b.observe("out", "state", st("capture", module="make-a-part"))
+    b.observe("out", "state", st("idle"))                         # stopped: not waiting on him
+    assert [x["module"] for x in b.needs()] == ["list-it"]
+    again = jobs.JobBook(tmp_path)                                # after a restart nothing is live
+    assert again.needs() == []

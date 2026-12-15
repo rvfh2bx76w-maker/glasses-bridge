@@ -211,6 +211,30 @@ class Bridge:
                 pass
 
     # ------------------------------------------------------------------ desk (SPG Glasses tab)
+    def desk_summary(self):
+        s = self.c.session
+        return {"service": "glasses-bridge", "version": VERSION,
+                "phone": {"control": self.c.writer is not None, "media": receiver.current["sess"] is not None},
+                "phase": s.phase, "module": s.module, "waiting": self.book.needs()}
+
+    async def summary_loop(self, every=2.0, refresh=20.0):
+        """Keep data/desk_summary.json current for SPG's Home ("Needs you" and the Glasses tile),
+        which reads the file on EVO-X1 instead of calling the bridge. "at" says it is fresh."""
+        last, wrote = None, 0.0
+        path = DATA / "desk_summary.json"
+        while True:
+            try:
+                cur = self.desk_summary()
+                if cur != last or time.time() - wrote > refresh:
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps({**cur, "at": time.time()}, ensure_ascii=False, default=str),
+                                   encoding="utf-8")
+                    tmp.replace(path)
+                    last, wrote = cur, time.time()
+            except Exception as e:
+                log(f"desk summary failed: {e!r}")
+            await asyncio.sleep(every)
+
     def desk_state(self, limit=20):
         s = self.c.session
         sess = receiver.current["sess"]
@@ -223,6 +247,7 @@ class Bridge:
                 "video": {"streaming": age is not None and age < 3, "last_frame_age_s": age},
                 "phase": s.phase, "module": s.module, "photos": len(s.photos),
                 "readback": s.readback, "parked": bool(s.parked), "last_said": s.last_said,
+                "waiting": self.book.needs(),
                 "modules": self.welcome()["modules"],
                 "screen": {k: receiver.SCREEN.get(k) for k in ("state", "id", "text", "error")},
                 "jobs": self.book.list(limit)}
@@ -295,6 +320,7 @@ class Bridge:
         self.port = server.sockets[0].getsockname()[1]
         self.loop.create_task(self.c.ticker())
         self.loop.create_task(self.upkeep())
+        self.loop.create_task(self.summary_loop(0.5 if os.environ.get("GB_FAST") else 2.0))
         log(f"glasses-bridge {VERSION} on {host}:{self.port}; allowed logins: {len(ALLOWED)}; "
             f"modules: {', '.join(self.c.session.modules)}")
         return server
