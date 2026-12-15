@@ -6,10 +6,16 @@ line back, so you know what it heard.
 ## Start
 | You do | It does |
 |---|---|
-| "Hey Meta, start Glasses Bridge", or double-press the capture button | Tone. "Ready. Say list it or make a part." |
+| Double-press the capture button (or "Hey Meta, start Glasses Bridge", see note) | Tone. "Ready. Say list it or make a part." |
 | Say "list it" (or "sell this", "make a listing"), or press capture once | Starts List it |
 | iPhone: Action Button or Back Tap Shortcut opening `glassesbridge://module/list-it` | Same, straight into List it |
 | Say "concierge" (or "do this for me", "handle this for me") | Starts the Concierge: no photos, it asks what you want done |
+
+Note on "Hey Meta, start": Meta only routes that phrase to an app built with the
+project's App ID and handed out on a Beta release channel. That build must get its
+sign-in callback through an HTTPS Universal Link, which needs Apple's Associated
+Domains entitlement, and a free Apple ID can't sign that. So with the free account
+and iloader, use the double-press. A paid Apple Developer membership would lift it.
 
 ## Photos (List it wants 3 to 8)
 | You do | It does |
