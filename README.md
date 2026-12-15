@@ -25,6 +25,10 @@ Before the first run:
 
 1. Meta AI app: turn on developer mode for the Wearables toolkit (needs Meta's ID check).
    The app uses `MetaAppID = 0`, which is developer mode.
+   A linked build (Meta App ID, client token, Beta channel, "Hey Meta, start")
+   needs an HTTPS Universal Link, so Apple's Associated Domains entitlement,
+   which free Apple IDs can't sign (Apple's supported-capabilities table, checked
+   2026-12-15). Developer mode stays the path on the free account.
 2. iPhone: trust the developer profile, and turn on Developer Mode.
 3. Open Glasses Bridge, tap Connect to Meta AI, approve, then Start video.
 
