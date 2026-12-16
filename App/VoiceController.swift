@@ -75,6 +75,12 @@ final class VoiceController: NSObject, ObservableObject {
     private var recognitionGen = 0
     private var endpointTask: Task<Void, Never>?
     private var resumePhoneAfterSpeech = false
+    /// Dictation switched to the iPhone recognizer because the glasses sent no words.
+    private var phoneOverride = false
+    private var dictationWatch: Task<Void, Never>?
+    private var heardSinceListen = false
+    private var restartAfterSpeaking = false
+    private var lastSaidAt = Date.distantPast
 
     // One number per utterance so the conductor can drop a repeat of the same one.
     private var seq = 0
@@ -384,8 +390,60 @@ final class VoiceController: NSObject, ObservableObject {
     /// command / dictation: every partial and final goes to the conductor; it
     /// decides when you're done.
     func setListening(_ mode: String) {
+        let was = listenMode
         listenMode = mode
+        heardSinceListen = false
+        let recognizerState = glassesSpeech.map { String(describing: $0.state) } ?? "none"
+        let fallback = phoneOverride ? ", iPhone fallback" : ""
+        blog("speech", "listen \(mode) (was \(was)); ears \(ears.rawValue)\(fallback), glasses speech \(recognizerState)")
+        if mode != "dictation", phoneOverride {
+            phoneOverride = false
+            stopPhoneRecognizer()
+            blog("speech", "back to the glasses recognizer")
+        }
         applyListening()
+        dictationWatch?.cancel()
+        dictationWatch = nil
+        if mode == "dictation", was != "dictation" {
+            // After photos the glasses recognizer can go quiet. Start it fresh, then make sure words arrive.
+            if let sp = glassesSpeech, !phoneOverride {
+                blog("speech", "fresh glasses recognizer for dictation")
+                sp.stop()
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard let self, self.listenMode == "dictation", !self.phoneOverride, let sp = self.glassesSpeech else { return }
+                    sp.start()
+                    self.markListenStart()
+                }
+            }
+            watchDictation()
+        }
+    }
+
+    /// No words from the glasses within 6 s of the prompt ending: listen with the iPhone recognizer instead.
+    private func watchDictation() {
+        guard glassesSpeech != nil else { return }
+        dictationWatch = Task { [weak self] in
+            var quietFor = 0.0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled, self.listenMode == "dictation", !self.phoneOverride else { return }
+                if self.heardSinceListen { return }
+                quietFor = (self.speaking || Date() < self.quietUntil) ? 0 : quietFor + 0.5
+                if quietFor >= 6 {
+                    guard await self.phoneSpeechAllowed(ask: false) else {
+                        blog("speech", "no words from the glasses in 6 s; iPhone recognizer not allowed")
+                        return
+                    }
+                    guard self.listenMode == "dictation", !self.heardSinceListen else { return }
+                    blog("speech", "no words from the glasses in 6 s; switching dictation to the iPhone recognizer")
+                    self.phoneOverride = true
+                    self.glassesSpeech?.stop()
+                    self.startPhoneRecognizer()
+                    return
+                }
+            }
+        }
     }
 
     private var wantsToListen: Bool { listenMode == "command" || listenMode == "dictation" }
@@ -393,7 +451,7 @@ final class VoiceController: NSObject, ObservableObject {
     private func applyListening() {
         keepAliveTask?.cancel()
         keepAliveTask = nil
-        if let sp = glassesSpeech {
+        if let sp = glassesSpeech, !phoneOverride {
             stopPhoneRecognizer()
             if wantsToListen {
                 if sp.state != .started && sp.state != .starting { sp.start() }
@@ -405,7 +463,7 @@ final class VoiceController: NSObject, ObservableObject {
             if !speaking { useAudio(listening: false) }
             return
         }
-        if wantsToListen, ears == .phone {
+        if wantsToListen, ears == .phone || phoneOverride {
             if speaking { resumePhoneAfterSpeech = true; return }
             startPhoneRecognizer()
             startKeepAlive()
@@ -437,25 +495,29 @@ final class VoiceController: NSObject, ObservableObject {
         guard wantsToListen, Date().timeIntervalSince(lastRestart) > 1 else { return }
         lastRestart = Date()
         blog("controls", "restarting speech (\(why))")
-        if let sp = glassesSpeech {
+        if let sp = glassesSpeech, !phoneOverride {
             sp.stop()
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 300_000_000)
-                guard let self, self.wantsToListen, let sp = self.glassesSpeech else { return }
+                guard let self, self.wantsToListen, !self.phoneOverride, let sp = self.glassesSpeech else { return }
                 sp.start()
                 self.markListenStart()
             }
-        } else if ears == .phone, !speaking {
+        } else if ears == .phone || phoneOverride, !speaking {
             restartPhoneRecognizer()
         }
     }
 
     private func glassesSpeechState(_ state: SpeechState) {
+        blog("speech", "glasses recognizer \(state)")
+        guard !phoneOverride else { return }
+        // Stopped while we were talking: start again once the line is done.
+        if state == .stopped, wantsToListen, speaking { restartAfterSpeaking = true }
         // The glasses stop listening on their own after about a minute. Start again.
         if state == .stopped, wantsToListen, !speaking {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 300_000_000)
-                guard let self, self.wantsToListen, let sp = self.glassesSpeech, sp.state == .stopped else { return }
+                guard let self, self.wantsToListen, !self.phoneOverride, let sp = self.glassesSpeech, sp.state == .stopped else { return }
                 blog("controls", "glasses speech stopped by itself; starting it again")
                 sp.start()
                 self.markListenStart()
@@ -478,8 +540,20 @@ final class VoiceController: NSObject, ObservableObject {
     private func heardText(_ text: String, final: Bool, source: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, wantsToListen else { return }
-        // Don't send our own voice back: skip while speaking and just after.
-        if speaking || Date() < quietUntil { return }
+        if phoneOverride, source == "glasses" { return }
+        // Don't send our own voice back: skip while speaking and just after. Glasses words arrive late.
+        let quietEnd = source == "glasses" ? quietUntil.addingTimeInterval(1.1) : quietUntil
+        if speaking || Date() < quietEnd {
+            if final { blog("speech", "dropped while speaking (\(source)): \(String(t.prefix(40)))") }
+            return
+        }
+        if Date().timeIntervalSince(lastSaidAt) < 12, Self.looksLikeEcho(t, of: lastSaid) {
+            blog("speech", "dropped our own voice (\(source)): \(String(t.prefix(40)))")
+            return
+        }
+        if !heardSinceListen { blog("speech", "first words (\(source), \(final ? "final" : "partial")): \(String(t.prefix(40)))") }
+        heardSinceListen = true
+        if final { blog("speech", "heard (\(source)): \(String(t.prefix(40)))") }
         lastWordsAt = Date()
         lastHeard = t
         onSpeech?(t, final, source)
@@ -487,6 +561,17 @@ final class VoiceController: NSObject, ObservableObject {
     }
 
     var speechSeq: Int { seq }
+
+    /// Most of the heard words were in what we just said: our own voice through the glasses mic.
+    static func looksLikeEcho(_ heard: String, of said: String) -> Bool {
+        func words(_ s: String) -> [String] {
+            s.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "'") }.map(String.init)
+        }
+        let h = words(heard)
+        let saidWords = Set(words(said))
+        guard h.count >= 5, !saidWords.isEmpty else { return false }   // short commands often repeat the menu
+        return Double(h.filter { saidWords.contains($0) }.count) / Double(h.count) >= 0.6
+    }
 
     // MARK: Phone recognizer
 
@@ -583,7 +668,7 @@ final class VoiceController: NSObject, ObservableObject {
 
     private func restartPhoneRecognizer() {
         stopPhoneRecognizer()
-        if wantsToListen, glassesSpeech == nil, ears == .phone, !speaking {
+        if wantsToListen, glassesSpeech == nil && ears == .phone || phoneOverride, !speaking {
             startPhoneRecognizer()
         }
     }
@@ -658,6 +743,7 @@ final class VoiceController: NSObject, ObservableObject {
             useAudio(listening: false)
         }
         lastSaid = t
+        lastSaidAt = Date()
         let u = AVSpeechUtterance(string: t)
         u.rate = VoiceSettings.rate
         u.voice = VoiceSettings.voice
@@ -674,9 +760,17 @@ final class VoiceController: NSObject, ObservableObject {
         guard !synth.isSpeaking else { return }
         speaking = false
         quietUntil = Date().addingTimeInterval(0.4)
+        if restartAfterSpeaking {
+            restartAfterSpeaking = false
+            if wantsToListen, !phoneOverride, let sp = glassesSpeech, sp.state == .stopped {
+                blog("speech", "glasses recognizer stopped during our line; starting it again")
+                sp.start()
+                markListenStart()
+            }
+        }
         if resumePhoneAfterSpeech {
             resumePhoneAfterSpeech = false
-            if wantsToListen, ears == .phone, glassesSpeech == nil {
+            if wantsToListen, glassesSpeech == nil && ears == .phone || phoneOverride {
                 Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 400_000_000)
                     guard let self, !self.speaking else { return }

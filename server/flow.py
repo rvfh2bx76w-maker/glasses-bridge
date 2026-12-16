@@ -11,6 +11,7 @@ Outputs : self.out    messages for the phone  (say, chime, listen, capture, stre
 The conductor owns I/O: it sends self.out, runs self.calls off the event loop and feeds results back.
 Nothing here posts, pays or messages anyone: a "go" is only passed on after a spoken yes.
 """
+import re
 import time
 import uuid
 import intents
@@ -39,6 +40,7 @@ class Session:
         self.out, self.calls = [], []
         self.capabilities = {}
         self.help_given = set()
+        self.recent_said = []       # (time, text) of the last lines spoken, for the echo filter
         self._reset()
         self.parked = None          # an open job he can come back to: dict(module, job_id, readback)
         self.on_external = None     # bridge hook: fn(name) for actions that live outside the flow
@@ -53,6 +55,7 @@ class Session:
         self.consumed_seq = None
         self.pending_edit = None
         self.retake = False         # capturing replacement photos for an open job
+        self.empty_describes = 0    # "done" with nothing heard, in a row
         self.submit_id = None       # one id per item, so a retry after a dropped link never makes a second job
 
     def mod(self):
@@ -87,7 +90,30 @@ class Session:
     def say(self, text, interrupt=True, remember=True):
         if remember:
             self.last_said = text
+        self.recent_said.append((self.clock(), text))
+        del self.recent_said[:-3]
         self.emit("say", text=text, interrupt=interrupt)
+
+    ECHO_WINDOW = 12.0          # seconds a spoken line can come back through the mic
+    ECHO_SHARE = 0.6            # this share of the heard words were in what we just said -> our own voice
+
+    @staticmethod
+    def _words(text):
+        return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+    def is_echo(self, text):
+        """True when what came in is our own speech heard back through the glasses mic."""
+        heard = self._words(text)
+        if len(heard) < 5:
+            return False            # commands are short ("read the screen", "cancel") and often repeat the menu
+        now = self.clock()
+        said = set()
+        for t, line in self.recent_said:
+            if now - t <= self.ECHO_WINDOW:
+                said.update(self._words(line))
+        if not said:
+            return False
+        return sum(w in said for w in heard) / len(heard) >= self.ECHO_SHARE
 
     def chime(self, name):
         self.emit("chime", name=name)
@@ -523,6 +549,7 @@ class Session:
 
     def _to_describe(self, announce=True):
         self.phase = "describe"
+        self.empty_describes = 0
         self.emit("stream", on=False)
         self.chime("listen")
         if announce:
@@ -538,7 +565,11 @@ class Session:
     def _end_describe(self):
         text = " ".join(self.text_parts + ([self.partial] if self.partial else [])).strip()
         if not text and self.mod().get("needs_transcript"):
-            self.say("I didn't hear a description. Tell me about it, then say done.")
+            self.empty_describes += 1
+            if self.empty_describes >= 2:
+                self.say("I'm not hearing you. Check the app screen, or say cancel.")
+            else:
+                self.say("I didn't hear a description. Tell me about it, then say done.")
             self.timer(self.s.describe_nudge, "describe_nudge")
             return
         self.text_parts, self.partial = ([text] if text else []), ""

@@ -88,6 +88,8 @@ class Conductor:
 
     async def send(self, type_, payload):
         self.note("out", type_, payload)
+        if type_ in ("listen", "say"):
+            log(f"{type_} {payload.get('mode') or repr(str(payload.get('text', ''))[:60])}")
         if type_ == "notify" and (self.writer is None or not payload.get("only_if_background", True)):
             await asyncio.get_running_loop().run_in_executor(None, push, payload)
         w = self.writer
@@ -210,8 +212,23 @@ class Conductor:
         except ValueError:
             return
         t, p = msg.get("type"), msg.get("payload") or {}
-        self.note("in", t, p)
         s = self.session
+        if t == "log":
+            # The phone's own diagnostics (speech engine, mic, glasses link): into bridge.log, nowhere else.
+            lines = p.get("lines") if isinstance(p, dict) else None
+            for line in (lines if isinstance(lines, list) else [])[:50]:
+                logutil.log("phone", str(line)[:300])
+            return
+        if t == "speech":
+            text = str(p.get("text", ""))
+            if s.is_echo(text):
+                log(f"echo dropped ({'final' if p.get('final') else 'partial'}, {s.phase}): {text[:60]!r}")
+                return
+            if p.get("final"):
+                log(f"heard ({s.phase}, {p.get('source') or 'glasses'}): {text[:60]!r}")
+        elif t == "input":
+            log(f"input {p.get('kind', '')} {p.get('press', '')} ({s.phase})")
+        self.note("in", t, p)
         async with self.lock:
             if t == "hello" and self.welcome:
                 await self.send("welcome", self.welcome())

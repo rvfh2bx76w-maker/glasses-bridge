@@ -31,6 +31,8 @@ final class AppModel: ObservableObject {
     private var streamForReadScreen = false
     private var streamForConductor = false
     private var helloTask: Task<Void, Never>?
+    private var logForwarder: Task<Void, Never>?
+    private var forwardedUpTo = Date.distantPast
 
     private static var toolkitConfigured = false
 
@@ -108,6 +110,7 @@ final class AppModel: ObservableObject {
         setup.bind(self)
         glasses.start()
         connection.start()
+        forwardPhoneLog()
     }
 
     /// The app came to the front.
@@ -235,6 +238,27 @@ final class AppModel: ObservableObject {
         var caps = voice.capabilities
         if let end = SetupModel.signingExpires { caps["signing_expires"] = .number(end.timeIntervalSince1970) }
         return caps
+    }
+
+    /// Every 2 s, the new speech, glasses and controls lines go to the server's bridge.log,
+    /// so a problem on the glasses can be read on EVO-X1 without the phone in hand.
+    private func forwardPhoneLog() {
+        logForwarder?.cancel()
+        logForwarder = Task { [weak self] in
+            let areas: Set<String> = ["speech", "glasses", "controls"]
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss.SSS"
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                let fresh = self.log.lines.filter { $0.at > self.forwardedUpTo && areas.contains($0.area) }.suffix(50)
+                guard let last = fresh.last else { continue }
+                let lines = fresh.map { JSONValue.string("\(f.string(from: $0.at)) [\($0.area)] \($0.text)") }
+                if self.connection.sendControl("log", ["lines": .array(Array(lines))]) {
+                    self.forwardedUpTo = last.at
+                }
+            }
+        }
     }
 
     private func sendCapabilitiesSoon() {
