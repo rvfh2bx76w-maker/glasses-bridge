@@ -569,7 +569,7 @@ final class VoiceController: NSObject, ObservableObject {
         }
         let h = words(heard)
         let saidWords = Set(words(said))
-        guard h.count >= 3, !saidWords.isEmpty else { return false }
+        guard h.count >= 5, !saidWords.isEmpty else { return false }   // short commands often repeat the menu
         return Double(h.filter { saidWords.contains($0) }.count) / Double(h.count) >= 0.6
     }
 

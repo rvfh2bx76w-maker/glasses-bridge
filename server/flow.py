@@ -104,8 +104,8 @@ class Session:
     def is_echo(self, text):
         """True when what came in is our own speech heard back through the glasses mic."""
         heard = self._words(text)
-        if len(heard) < 3:
-            return False            # "done", "cancel", "go" are always his
+        if len(heard) < 5:
+            return False            # commands are short ("read the screen", "cancel") and often repeat the menu
         now = self.clock()
         said = set()
         for t, line in self.recent_said:

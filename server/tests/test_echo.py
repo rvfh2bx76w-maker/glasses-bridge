@@ -25,6 +25,11 @@ class EchoTests(unittest.TestCase):
                     "it's a vintage camera lens with the cap"):
             self.assertFalse(self.s.is_echo(his), his)
 
+    def test_a_command_from_the_menu_is_his(self):
+        self.s.say("Ready. Say list it, or read the screen.")
+        for his in ("Read the screen, please.", "list it", "read the screen"):
+            self.assertFalse(self.s.is_echo(his), his)
+
     def test_echo_window_runs_out(self):
         self.s.say("I didn't hear a description. Tell me about it, then say done.")
         self.clock.t += 13
