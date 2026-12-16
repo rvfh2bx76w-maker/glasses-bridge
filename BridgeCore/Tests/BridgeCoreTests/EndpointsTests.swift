@@ -11,6 +11,12 @@ final class EndpointsTests: XCTestCase {
         XCTAssertEqual(e.jobs(limit: 50).absoluteString, "https://evo-x1.taild0def2.ts.net:8796/jobs.json?limit=50")
     }
 
+    func testListItPanel() {
+        XCTAssertEqual(ServerEndpoints.default.listIt.absoluteString, "https://evo-x1.taild0def2.ts.net:8795/")
+        XCTAssertEqual(ServerEndpoints(host: "evo-x1:8796")!.listIt.absoluteString, "https://evo-x1:8795/")
+        XCTAssertEqual(ServerEndpoints(host: "evo-x1.ts.net")!.listIt.absoluteString, "https://evo-x1.ts.net:8795/")
+    }
+
     func testNormalize() {
         XCTAssertEqual(ServerEndpoints.normalize("  wss://Evo-X1.ts.net:8796/glasses "), "evo-x1.ts.net:8796")
         XCTAssertEqual(ServerEndpoints.normalize("https://evo-x1.ts.net/health?x=1"), "evo-x1.ts.net")

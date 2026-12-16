@@ -12,6 +12,18 @@
     "readback_hint": "Say go to mark it ready, change the price, stop, or later.",
     "go_confirm": "Mark this listing ready to post? Say yes to confirm."
   },
+  "list-a-pile": {
+    "title": "List a pile",
+    "say": "list a pile",
+    "phrases": ["list a pile", "list a batch", "batch list", "bulk list", "list all of these"],
+    "endpoint": "http://127.0.0.1:8795/v1/messages?batch=1",
+    "photos": {"min": 2, "max": 40},
+    "needs_transcript": true,
+    "describe_say": "Now say the condition for the whole pile: new, like new, used excellent, used good, used fair, or for parts",
+    "working_say": "Sending the pile. list-it sorts it into items and drafts each one. Nothing gets posted.",
+    "readback_hint": "The drafts wait in list-it for you to check and post.",
+    "stop_say": "Stopped. Nothing was posted."
+  },
   "make-a-part": {
     "title": "Make a part",
     "say": "make a part",

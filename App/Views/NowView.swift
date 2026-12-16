@@ -12,6 +12,7 @@ struct NowView: View {
     @EnvironmentObject private var setup: SetupModel
     @AppStorage("selectedTab") private var tab = "now"
     @State private var lastFailure: String?
+    @State private var showListIt = false
 
     var body: some View {
         NavigationStack {
@@ -51,6 +52,9 @@ struct NowView: View {
             }
             .navigationTitle("Glasses Bridge")
             .navigationDestination(for: String.self) { JobDetailView(jobID: $0) }
+            .sheet(isPresented: $showListIt) {
+                SafariView(url: connection.endpoints.listIt).ignoresSafeArea()
+            }
             .refreshable {
                 connection.reconnectNow()
                 await app.refreshJobs()
@@ -149,6 +153,15 @@ struct NowView: View {
                 BigButton(title: "List it", symbol: "tag.fill", tint: .teal) { run(.module("list-it")) }
                 BigButton(title: "Stop", symbol: "stop.fill", tint: .red) { run(.stop) }
             }
+            Button { showListIt = true } label: {
+                Label("List with phone", systemImage: "camera.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .buttonBorderShape(.roundedRectangle(radius: 14))
+            .accessibilityHint("Opens list-it to take photos with this phone, talk with the keyboard's microphone, or list a pile of items")
             let extra = extraModules
             if !extra.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
