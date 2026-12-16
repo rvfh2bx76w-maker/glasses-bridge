@@ -7,6 +7,7 @@
   GET  /               live page (picture, Read screen);  /conductor  control traffic
   GET  /logs.txt       newest lines of data/bridge.log
   GET  /desk/state.json, POST /desk/cmd   the SPG Glasses tab (desk.py)
+  GET  /manifest.webmanifest, /static/*.png   home-screen web app (anyone; no data in them)
 
 Listens on 127.0.0.1:8796 (config.json). `tailscale serve` publishes that port on the
 tailnet and adds the caller's Tailscale login, which must be in allowed_logins.
@@ -19,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import logutil, wsproto, receiver, conductor, jobs, desk  # noqa: E402
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 CONFIG = receiver.CONFIG
 HOST = os.environ.get("GB_HOST", CONFIG.get("host", "127.0.0.1"))
 PORT = int(os.environ.get("GB_PORT", CONFIG.get("port", 8796)))
@@ -31,6 +32,19 @@ DESK_ORIGINS = desk.origins(CONFIG)
 
 def log(msg):
     logutil.log("bridge", msg)
+
+
+STATIC = HERE / "static"
+MANIFEST = json.dumps({
+    "name": "Glasses Bridge", "short_name": "Glasses",
+    "description": "Live picture, Read screen and jobs from the Meta glasses on EVO-X1",
+    "start_url": "/", "scope": "/", "display": "standalone",
+    "background_color": "#111827", "theme_color": "#111827",
+    "icons": [{"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+              {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+              {"src": "/static/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"}]})
+STATIC_FILES = {"/static/" + f: f for f in ("icon-192.png", "icon-512.png", "apple-touch-icon.png")}
+STATIC_FILES["/apple-touch-icon.png"] = "apple-touch-icon.png"   # iOS asks for this path on its own
 
 
 def speakable(text, limit=420):
@@ -174,6 +188,12 @@ class Bridge:
         try:
             if p == "/health":
                 return await http(writer, 200, "application/json", json.dumps(self.health(ok)))
+            # The home-screen icon and manifest carry no data, and the phone may fetch them
+            # without the login header, so they are served to anyone.
+            if p == "/manifest.webmanifest":
+                return await http(writer, 200, "application/manifest+json", MANIFEST)
+            if p in STATIC_FILES:
+                return await http(writer, 200, "image/png", (STATIC / STATIC_FILES[p]).read_bytes())
             if not ok:
                 log(f"refused {p} from login={login or '-'}")
                 return await http(writer, 403, "text/plain", "This Tailscale login isn't allowed.\n")
