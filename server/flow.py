@@ -255,7 +255,8 @@ class Session:
         self.chime("shutter")
         n = len(self.photos)
         if n >= maxp:
-            self.say(f"{n}. That's the most I take. Now tell me about it, then say done.")
+            ask = self.mod().get("describe_say") or "Now tell me about it"
+            self.say(f"{n}. That's the most I take. {ask}, then say done.")
             self._to_describe(announce=False)
         else:
             self.say(str(n), interrupt=False, remember=False)
@@ -587,8 +588,12 @@ class Session:
             first = "describe" not in self.help_given
             self.help_given.add("describe")
             n = len(self.photos)
-            self.say(f"Got {n} photos. Now tell me about it. Say done when finished." if first
-                     else f"Got {n}. Tell me about it.")
+            ask = self.mod().get("describe_say")
+            if ask:
+                self.say(f"Got {n} photos. {ask}. Say done when finished.")
+            else:
+                self.say(f"Got {n} photos. Now tell me about it. Say done when finished." if first
+                         else f"Got {n}. Tell me about it.")
         self.listen(LISTEN_DICTATE, endpoint_ms=int(self.s.describe_silence * 1000))
         self.timer(self.s.describe_nudge, "describe_nudge")
         self.state()

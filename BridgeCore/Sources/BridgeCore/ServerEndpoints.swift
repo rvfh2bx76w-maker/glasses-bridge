@@ -24,6 +24,18 @@ public struct ServerEndpoints: Equatable, Sendable {
     public var health: URL { URL(string: "https://\(host)/health")! }
     public var base: URL { URL(string: "https://\(host)")! }
 
+    /// list-it's own panel on the same machine: photos from the phone camera,
+    /// the keyboard's dictation, and piles of items. Same host name, its own port.
+    public static let listItPort = 8795
+    public var listIt: URL {
+        var c = URLComponents()
+        c.scheme = "https"
+        c.host = URLComponents(string: "https://\(host)")?.host ?? host
+        c.port = ServerEndpoints.listItPort
+        c.path = "/"
+        return c.url!
+    }
+
     public func jobs(limit: Int = 50) -> URL {
         URL(string: "https://\(host)/jobs.json?limit=\(max(1, limit))")!
     }
