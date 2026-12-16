@@ -26,6 +26,7 @@ final class AppModel: ObservableObject {
 
     private var started = false
     private var bag: Set<AnyCancellable> = []
+    private var batteryWarned = 100   // the lowest battery mark already spoken (20 or 10)
     private var readJobID: String?
     private var readTimeout: Task<Void, Never>?
     private var streamForReadScreen = false
@@ -105,6 +106,18 @@ final class AppModel: ObservableObject {
         glasses.$registration.removeDuplicates().sink { [weak self] reg in
             guard let self, reg == .registered else { return }
             Task { await self.voice.arm("registered") }
+        }.store(in: &bag)
+
+        // Say it once when the glasses battery drops past 20 % and again past 10 %,
+        // so they don't just go dark in the middle of a job.
+        glasses.$battery.removeDuplicates().sink { [weak self] level in
+            guard let self, let level else { return }
+            if level > 25 { self.batteryWarned = 100; return }
+            for mark in [20, 10] where level <= mark && self.batteryWarned > mark {
+                self.batteryWarned = mark
+                self.announce.problem("Glasses battery is at \(level) percent.")
+                break
+            }
         }.store(in: &bag)
 
         setup.bind(self)
@@ -218,7 +231,11 @@ final class AppModel: ObservableObject {
         let phase = jobs.conductor.phase
         guard phase == "capture" || phase == "choose" else { return }
         let pts = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        connection.controlLink.sendBinary(MediaSender.photoFrame(jpeg, pts: pts))
+        if !connection.controlLink.sendBinary(MediaSender.photoFrame(jpeg, pts: pts)) {
+            // The link to EVO-X1 is down right now: the photo never left the phone.
+            announce.problem("That photo didn't reach the server. Take it again once I'm reconnected.")
+            return
+        }
         if !announce.serverListsSteps {
             // An older server doesn't list photos in the job; keep a copy for the timeline.
             let path = "phone:/photos/\(UUID().uuidString).jpg"

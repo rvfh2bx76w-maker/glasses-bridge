@@ -37,7 +37,7 @@ Say or tap "status" any time after a double-press.
 It reads the title, suggested price and anything it needs from you, then waits.
 | You say | It does |
 |---|---|
-| "go" | Asks "Mark this listing ready to post? Say yes to confirm." Only a spoken yes counts. With no eBay token set, ready means ready, never posted |
+| "go" | Asks "Mark this listing ready to post? Say yes to confirm." Only a spoken yes counts: a button press there just repeats the question. With no eBay token set, ready means ready, never posted |
 | "change the price to 45", "price forty five", "title …", "condition used", "free shipping" | Edits the draft and reads it back |
 | "the second one" | Answers its question from the options it read |
 | "retake" (or "new photos", "more photos") | Camera back on. Take new photos, say "done", and it re-runs the draft with them. No new description needed |
@@ -47,6 +47,16 @@ It reads the title, suggested price and anything it needs from you, then waits.
 | "cancel", or the touchpad back gesture | Ends without a decision; nothing posted |
 
 "help" works anywhere and says what you can say at that step.
+
+## When something goes wrong
+| What happens | What it does |
+|---|---|
+| The module fails ("did not answer") | Your photos are kept. Say "retry" or press capture once to try again (same item, no second listing), or say "cancel" |
+| The phone locks, the app goes to the background, or Wi-Fi or Tailscale drops | Photos and words so far are kept. When the app reconnects within 15 minutes it carries on where you were, on its own. After that, double-press to pick it up |
+| A draft is ready while the app is asleep | A push comes from your ntfy (topic `glasses-bridge`, subscribe once in the ntfy app). Open the app or double-press to hear it |
+| A photo can't reach EVO-X1 | "That photo didn't reach the server." Take it again once it reconnects |
+| Glasses battery at 20 % and 10 % | Says so once each time |
+| Double-press before any photo | "No photos yet. Press the capture button once for each photo" |
 
 ## Concierge (SPG Personal Concierge)
 Say what you want done, like "email my landlord that the sink is leaking" or "cancel my
