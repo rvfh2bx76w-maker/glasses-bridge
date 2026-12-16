@@ -297,3 +297,22 @@ def test_read_screen_by_voice_after_wake(svc, clip):
         streamer.cancel()
         await g.close(); await c.close()
     run(go())
+
+
+def test_home_screen_web_app(svc):
+    async def go():
+        code, body = await http_get(svc.port, "/manifest.webmanifest")   # no login needed
+        assert code == 200
+        m = json.loads(body)
+        assert m["display"] == "standalone" and m["start_url"] == "/"
+        for icon in m["icons"]:
+            code, png = await http_get(svc.port, icon["src"])
+            assert code == 200 and png[:8] == b"\x89PNG\r\n\x1a\n", icon["src"]
+        code, png = await http_get(svc.port, "/apple-touch-icon.png")
+        assert code == 200 and png[:4] == b"\x89PNG"
+        code, page = await http_get(svc.port, "/", LOGIN)
+        assert code == 200 and b'rel=manifest href="/manifest.webmanifest"' in page
+        assert b"apple-touch-icon" in page
+        code, _ = await http_get(svc.port, "/static/../config.json")
+        assert code == 403
+    run(go())

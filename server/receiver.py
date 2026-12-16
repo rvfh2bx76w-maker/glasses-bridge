@@ -474,8 +474,15 @@ def allowed(headers, writer=None):
 def status_page():
     sessions = sorted([p.name for p in DATA.iterdir() if p.is_dir()], reverse=True)[:10]
     rows = "".join(f"<li>{html.escape(n)}</li>" for n in sessions) or "<li>none yet</li>"
-    return f"""<!doctype html><meta name=viewport content="width=device-width">
+    return f"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Glasses Bridge live</title>
+<link rel=manifest href="/manifest.webmanifest">
+<link rel=icon type="image/png" sizes=192x192 href="/static/icon-192.png">
+<link rel=apple-touch-icon href="/static/apple-touch-icon.png">
+<meta name=apple-mobile-web-app-capable content=yes>
+<meta name=mobile-web-app-capable content=yes>
+<meta name=apple-mobile-web-app-title content="Glasses">
+<meta name=theme-color content="#111827">
 <body style="font-family:system-ui;max-width:960px;margin:1.5em auto;padding:0 1em">
 <h2>Glasses Bridge live</h2>
 <p id=line>Loading...</p>
