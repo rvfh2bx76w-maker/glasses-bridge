@@ -42,7 +42,10 @@ RECEIVER_CONF = json.loads(_cfg.read_text(encoding="utf-8")) if _cfg.exists() el
 HOST = CONF.get("host", "127.0.0.1")
 PORT = int(os.environ.get("GB_CONDUCTOR_PORT", CONF.get("port", 8797)))
 ALLOWED = {s.lower() for s in CONF.get("allowed_logins", RECEIVER_CONF.get("allowed_logins", []))}
-NTFY = CONF.get("ntfy") or {}          # {"url": "http://127.0.0.1:8781", "topic": "..."} optional
+# iPhone push when the app isn't connected: Mike's ntfy on EVO-X1 (relays to ntfy.sh for iOS).
+# Subscribe to the topic once in the ntfy iPhone app. Set "ntfy": {} in conductor.json to turn it off.
+NTFY = CONF.get("ntfy", {"url": os.environ.get("GB_NTFY_URL", "http://127.0.0.1:8781"), "topic": "glasses-bridge"}) or {}
+LINK_SILENT = 45.0                     # no frame from the phone this long (it pings every 15 s) -> it's gone
 
 
 def modules():
@@ -77,6 +80,7 @@ class Conductor:
         self.on_read_screen = None   # bridge: async fn() started by cmd read-screen
         self.welcome = None          # bridge: fn() -> payload for the welcome message
         self.adapters = {}           # module id -> adapter for modules without a one-call HTTP contract
+        self.last_rx = 0.0           # when the phone last sent anything (a suspended iPhone goes silent, not closed)
 
     # ---------------------------------------------------------------- outbound
     async def dispatch(self):
@@ -269,6 +273,15 @@ class Conductor:
     async def ticker(self):
         while True:
             await asyncio.sleep(0.25)
+            w = self.writer
+            if w is not None and time.monotonic() - self.last_rx > LINK_SILENT:
+                # iOS suspended the app (locked phone, app in background): the socket stays "open"
+                # but nothing arrives. Drop it so the job is kept and alerts go by push instead.
+                log("phone silent, dropping the link")
+                try:
+                    w.transport.abort()
+                except Exception:
+                    pass
             async with self.lock:
                 self.session.tick()
                 await self.dispatch()
@@ -314,9 +327,11 @@ class Conductor:
             except Exception:
                 pass
         log("phone connected")
+        self.last_rx = time.monotonic()
         try:
             while True:
                 op, data = await reader_frame(reader)
+                self.last_rx = time.monotonic()
                 if op == 0x8:
                     break
                 if op == 0x9:
@@ -330,7 +345,12 @@ class Conductor:
         finally:
             if self.writer is writer:
                 self.writer = None
-            log("phone disconnected")
+                async with self.lock:
+                    log(f"phone disconnected ({self.session.phase})")
+                    self.session.on_link_lost()
+                    await self.dispatch()
+            else:
+                log("phone disconnected (replaced)")
             try:
                 writer.close()
             except Exception:

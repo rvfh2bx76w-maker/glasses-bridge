@@ -144,11 +144,36 @@ class Session:
     def on_hello(self, capabilities: dict):
         self.capabilities = capabilities or {}
         self.state()
+        p = self.parked
+        if self.phase == "idle" and p and p.get("by_link") and self.clock() - p.get("at", 0) < self.LINK_RESUME:
+            # The link dropped mid-job and came back: carry on where he was.
+            return self._resume_parked()
         if self.phase == "readback" and self.readback:
             # The phone dropped while the module worked: give the result now.
             self.chime("attention")
             self._speak_readback()
             self.listen(LISTEN_CMD)
+
+    LINK_RESUME = 900.0         # a job parked by a dropped link comes back by itself within this long
+
+    def on_link_lost(self):
+        """The phone dropped (app backgrounded, phone locked, Wi-Fi or Tailscale gone).
+        Keep what he has and stop talking into the void."""
+        ph = self.phase
+        if ph in ("capture", "describe"):
+            self._park("", by_link=True)
+        elif ph == "choose":
+            self._sleep()
+        elif ph == "confirm_go":
+            self.phase = "readback"     # a yes must come live, after he hears the question again
+            self.deadline = self.deadline_kind = None
+            self.state()
+        elif ph == "readback":
+            self.deadline = self.deadline_kind = None   # on_hello reads it again; nothing to time out meanwhile
+            self.emit("notify", title=self.mod().get("title", "Glasses"),
+                      body=("Waiting for you: " + ((self.readback or {}).get("speech") or ""))[:200],
+                      only_if_background=True)
+            self.state()
 
     def _signing_warning(self, wall=None):
         """Once a day, when the app's 7-day signing has under 36 hours left, say so
@@ -177,11 +202,14 @@ class Session:
             elif press == "hold":
                 verb = "done"
             elif press == "shortPress":
+                # A press never confirms: "go" needs a spoken yes, so in confirm_go it repeats the question.
                 verb = {"capture": "photo", "describe": "done", "readback": "repeat",
-                        "confirm_go": "yes", "choose": "default_module", "idle": "wake"}.get(self.phase)
+                        "confirm_go": "repeat", "choose": "default_module", "idle": "wake",
+                        "failed": "retry", "working": "status"}.get(self.phase)
         elif kind == "select":
             verb = {"idle": "wake", "choose": "default_module", "capture": "done", "describe": "done",
-                    "readback": "repeat", "confirm_go": "yes", "working": "status"}.get(self.phase, "done")
+                    "readback": "repeat", "confirm_go": "repeat", "working": "status",
+                    "failed": "retry"}.get(self.phase, "done")
         elif kind == "back":
             verb = "no" if self.phase == "confirm_go" else "cancel"
         elif kind == "nav":
@@ -243,7 +271,7 @@ class Session:
             self.chime("error")
             reason = (reply or {}).get("error", "no answer")
             self.say(f"{self.mod().get('title', 'The module')} did not answer: {reason}. "
-                     f"Your photos are kept. Say retry, or cancel.")
+                     f"Your photos are kept. Say retry or press capture, or say cancel.")
             self.listen(LISTEN_CMD)
             self.state()
             return
@@ -264,7 +292,7 @@ class Session:
         status, detail = p.get("status"), p.get("detail") or ""
         if status == "failed":
             self.chime("error")
-            self.say(f"That didn't work: {detail}. Say retry, or cancel.")
+            self.say(f"That didn't work: {detail}. Say retry or press capture, or say cancel.")
             self.phase = "failed"
             self.listen(LISTEN_CMD)
         elif kind == "decision" and self.pending_edit == "stop" and status not in ("printing", "done"):
@@ -380,6 +408,9 @@ class Session:
                 return self.state()
             if verb == "done":
                 need = self.mod().get("photos", {}).get("min", 0)
+                if not self.photos and need:
+                    return self.say(f"No photos yet. Press the capture button once for each photo, "
+                                    f"or say photo. {self.mod().get('title')} needs at least {need}.")
                 if len(self.photos) < need:
                     return self.say(f"I have {len(self.photos)}. {self.mod().get('title')} needs at least {need}. "
                                     f"Take {need - len(self.photos)} more.")
@@ -691,12 +722,16 @@ class Session:
         self.chime("end")
         self._sleep()
 
-    def _park(self, message, notify=False):
-        if self.job_id or self.photos:
+    def _park(self, message, notify=False, by_link=False):
+        text = self.text_parts + ([self.partial] if self.partial else [])
+        if self.job_id or self.photos or text:
             self.parked = {"module": self.module, "job_id": self.job_id, "readback": self.readback,
-                           "photos": self.photos, "text": self.text_parts,
-                           "phase": "readback" if self.readback else ("describe" if self.text_parts else "capture")}
-        self.say(message)
+                           "photos": self.photos, "text": text,
+                           "phase": "readback" if self.readback else (
+                               "describe" if (text or self.phase == "describe") else "capture"),
+                           "by_link": by_link, "at": self.clock()}
+        if message:
+            self.say(message)
         if notify and self.readback:
             self.emit("notify", title=self.mod().get("title", "Glasses"),
                       body=(self.readback.get("speech") or "")[:200], only_if_background=False)
@@ -721,8 +756,10 @@ class Session:
             self.listen(LISTEN_CMD)
             self.timer(self.s.capture_nudge, "capture_nudge")
         else:
+            self.emit("stream", on=False)
             self.say("Back to your description. Keep going, or say done.")
             self.listen(LISTEN_DICTATE, endpoint_ms=int(self.s.describe_silence * 1000))
+            self.timer(self.s.describe_nudge, "describe_nudge")
         self.state()
 
     def _finish(self, note):
