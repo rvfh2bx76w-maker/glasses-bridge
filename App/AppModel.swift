@@ -13,6 +13,7 @@ final class AppModel: ObservableObject {
 
     let glasses = GlassesModel()
     let voice = VoiceController()
+    let live = GeminiLiveController()
     let connection = ConnectionManager()
     let jobs = JobsModel()
     let setup = SetupModel()
@@ -34,6 +35,7 @@ final class AppModel: ObservableObject {
     private var helloTask: Task<Void, Never>?
     private var logForwarder: Task<Void, Never>?
     private var forwardedUpTo = Date.distantPast
+    private var voiceModeBeforeLive: String?
 
     private static var toolkitConfigured = false
 
@@ -90,6 +92,20 @@ final class AppModel: ObservableObject {
             Task { _ = await self.perform(.wake, from: "Hey Meta") }
         }
         voice.onCapabilities = { [weak self] in self?.sendCapabilitiesSoon() }
+
+        live.onBeforeStart = { [weak self] in
+            guard let self else { return }
+            self.voiceModeBeforeLive = self.voice.listenMode
+            self.voice.stopSpeaking()
+            self.voice.setListening("off")
+        }
+        live.onAfterStop = { [weak self] in
+            guard let self else { return }
+            if let prev = self.voiceModeBeforeLive, prev != "off" {
+                self.voice.setListening(prev)
+            }
+            self.voiceModeBeforeLive = nil
+        }
 
         connection.controlHello = { [weak self] in self?.controlHello() ?? [:] }
         connection.mediaHello = {
@@ -154,7 +170,11 @@ final class AppModel: ObservableObject {
         switch c {
         case .readScreen:
             return await readScreen()
+        case .live:
+            toggleGeminiLive()
+            return nil
         case .stop:
+            if live.state.isActive { live.stop() }
             voice.stopSpeaking()
             if readScreenBusy, let id = readJobID { finishRead(id, status: .stopped, line: "Stopped.") }
         case .wake, .module:
@@ -170,6 +190,11 @@ final class AppModel: ObservableObject {
         let line = unreachableLine()
         announce.problem(line)
         return line
+    }
+
+    func toggleGeminiLive() {
+        start()
+        live.toggle(url: connection.endpoints.live, token: connection.token)
     }
 
     /// A tapped answer to the conductor's question (same path as a spoken one).
@@ -227,6 +252,9 @@ final class AppModel: ObservableObject {
     }
 
     private func photoTaken(_ jpeg: Data) {
+        if live.state == .live {
+            live.sendJPEG(jpeg)
+        }
         // Photos go to the conductor only while it is collecting them.
         let phase = jobs.conductor.phase
         guard phase == "capture" || phase == "choose" else { return }

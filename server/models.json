@@ -2,8 +2,10 @@
   "_doc": "Which models the glasses conductor uses, per module and per job. Tried in order. Edit to swap; no restart needed. Cloud entries need the key name to exist in the vault. screenread/read = vision models that read text off the stacked screen image; Tesseract is only the last fallback.",
   "providers": {
     "estate": {"base": "http://100.94.110.38:8090/v1", "timeout": 20},
-    "openrouter": {"base": "https://openrouter.ai/api/v1", "key_secret": "OPENROUTER_API_KEY", "timeout": 30}
+    "openrouter": {"base": "https://openrouter.ai/api/v1", "key_secret": "OPENROUTER_API_KEY", "timeout": 30},
+    "gemini": {"base": "https://generativelanguage.googleapis.com/v1beta/openai", "key_secret": "GEMINI_API_KEY", "timeout": 45}
   },
+  "live": {"provider": "gemini", "model": "gemini-live-1", "voice": "Aoede"},
   "default": {
     "intent": [{"provider": "estate", "model": "route:quick_tasks"}],
     "ask": [{"provider": "estate", "model": "auto"}]

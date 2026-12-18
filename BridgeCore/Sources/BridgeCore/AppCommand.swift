@@ -5,6 +5,7 @@ import Foundation
 public enum AppCommand: Equatable, Sendable {
     case wake
     case readScreen
+    case live
     case module(String)
     case stop
     /// Any other conductor verb: done, cancel, repeat, status, photo, go, yes, no, later, help.
@@ -14,7 +15,7 @@ public enum AppCommand: Equatable, Sendable {
         "wake", "photo", "done", "cancel", "undo", "go", "yes", "no", "stop", "repeat", "status", "help", "later",
     ]
 
-    /// glassesbridge://wake, glassesbridge://read-screen, glassesbridge://stop,
+    /// glassesbridge://wake, glassesbridge://read-screen, glassesbridge://live, glassesbridge://stop,
     /// glassesbridge://module/list-it, glassesbridge://cmd/done.
     /// Nil for anything else (Meta AI's return link goes to the toolkit).
     public static func parse(_ url: URL) -> AppCommand? {
@@ -24,6 +25,7 @@ public enum AppCommand: Equatable, Sendable {
         switch host {
         case "wake": return .wake
         case "read-screen", "readscreen", "read": return .readScreen
+        case "live": return .live
         case "stop": return .stop
         case "module":
             guard let m = parts.first, isSafeID(m) else { return .wake }
@@ -41,7 +43,7 @@ public enum AppCommand: Equatable, Sendable {
         !s.isEmpty && s.count <= 40 && s.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
     }
 
-    /// The `cmd` message for the conductor, or nil when the phone handles it (Read screen).
+    /// The `cmd` message for the conductor, or nil when the phone handles it (Read screen, Gemini Live).
     public var controlPayload: [String: JSONValue]? {
         switch self {
         case .wake: return ["name": "wake"]
@@ -49,7 +51,7 @@ public enum AppCommand: Equatable, Sendable {
         // The conductor treats cancel as "stop" on a finished draft and "end" anywhere else.
         case .stop: return ["name": "cancel"]
         case .verb(let v): return ["name": .string(v)]
-        case .readScreen: return nil
+        case .readScreen, .live: return nil
         }
     }
 
@@ -57,6 +59,7 @@ public enum AppCommand: Equatable, Sendable {
         switch self {
         case .wake: return "Wake"
         case .readScreen: return "Read screen"
+        case .live: return "Gemini Live"
         case .module(let m): return JobTitles.title(for: m)
         case .stop: return "Stop"
         case .verb(let v): return v.prefix(1).uppercased() + v.dropFirst()

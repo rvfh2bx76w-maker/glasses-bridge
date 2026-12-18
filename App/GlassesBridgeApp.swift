@@ -19,6 +19,7 @@ struct GlassesBridgeApp: App {
                 .environmentObject(app)
                 .environmentObject(app.glasses)
                 .environmentObject(app.voice)
+                .environmentObject(app.live)
                 .environmentObject(app.connection)
                 .environmentObject(app.jobs)
                 .environmentObject(app.setup)

@@ -7,6 +7,7 @@ final class EndpointsTests: XCTestCase {
         XCTAssertEqual(e.host, "evo-x1.taild0def2.ts.net:8796")
         XCTAssertEqual(e.media.absoluteString, "wss://evo-x1.taild0def2.ts.net:8796/glasses")
         XCTAssertEqual(e.control.absoluteString, "wss://evo-x1.taild0def2.ts.net:8796/control")
+        XCTAssertEqual(e.live.absoluteString, "wss://evo-x1.taild0def2.ts.net:8796/live")
         XCTAssertEqual(e.health.absoluteString, "https://evo-x1.taild0def2.ts.net:8796/health")
         XCTAssertEqual(e.jobs(limit: 50).absoluteString, "https://evo-x1.taild0def2.ts.net:8796/jobs.json?limit=50")
     }
@@ -52,5 +53,11 @@ final class EndpointsTests: XCTestCase {
         XCTAssertNil(e.resource("http://evo:8796/p.jpg"))
         XCTAssertNil(e.resource("/jobs/../../etc"))
         XCTAssertNil(e.resource(""))
+    }
+
+    func testLiveCommand() {
+        XCTAssertEqual(AppCommand.parse(URL(string: "glassesbridge://live")!), .live)
+        XCTAssertNil(AppCommand.live.controlPayload)
+        XCTAssertEqual(AppCommand.live.label, "Gemini Live")
     }
 }
