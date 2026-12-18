@@ -7,6 +7,7 @@ struct NowView: View {
     @EnvironmentObject private var app: AppModel
     @EnvironmentObject private var glasses: GlassesModel
     @EnvironmentObject private var voice: VoiceController
+    @EnvironmentObject private var live: GeminiLiveController
     @EnvironmentObject private var connection: ConnectionManager
     @EnvironmentObject private var jobs: JobsModel
     @EnvironmentObject private var setup: SetupModel
@@ -40,6 +41,7 @@ struct NowView: View {
                         AnswerCard(conductor: jobs.conductor)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
+                    GeminiLiveCard()
                     controls
                     ActivityList(items: jobs.activity.recent(12).reversed())
                 }
@@ -49,6 +51,7 @@ struct NowView: View {
                 .animation(Look.spring, value: setup.ready)
                 .animation(Look.spring, value: needsAnswer)
                 .animation(Look.spring, value: lastFailure)
+                .animation(Look.spring, value: live.state)
             }
             .navigationTitle("Glasses Bridge")
             .navigationDestination(for: String.self) { JobDetailView(jobID: $0) }
@@ -192,6 +195,117 @@ struct NowView: View {
                 withAnimation { lastFailure = failure }
             }
         }
+    }
+}
+
+// MARK: Gemini Live card
+
+struct GeminiLiveCard: View {
+    @EnvironmentObject private var app: AppModel
+    @EnvironmentObject private var live: GeminiLiveController
+    @AppStorage(GeminiLiveController.voiceKey) private var selectedVoice = GeminiLiveController.defaultVoice
+
+    var body: some View {
+        Card {
+            HStack(spacing: 12) {
+                Image(systemName: symbolName)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                    .frame(width: 36, height: 36)
+                    .background(accentColor.opacity(0.14), in: Circle())
+                    .symbolEffect(.pulse, options: .repeating, isActive: live.state == .live)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Gemini Live").font(.headline)
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(subtitleColor)
+                }
+
+                Spacer()
+
+                Button {
+                    app.toggleGeminiLive()
+                } label: {
+                    Label(live.state.isActive ? "Stop" : "Start",
+                          systemImage: live.state.isActive ? "stop.fill" : "mic.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(live.state.isActive ? .red : .purple)
+                .buttonBorderShape(.capsule)
+            }
+
+            if case .error(let message) = live.state {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Button("Dismiss") { live.dismissError() }
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+
+            if live.state.isActive || !live.userTranscript.isEmpty || !live.modelTranscript.isEmpty {
+                Divider()
+                if !live.userTranscript.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("You").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text(live.userTranscript).font(.subheadline).textSelection(.enabled)
+                    }
+                }
+                if !live.modelTranscript.isEmpty {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Gemini (\(live.activeVoice))").font(.caption.weight(.semibold)).foregroundStyle(.purple)
+                        Text(live.modelTranscript).font(.subheadline).textSelection(.enabled)
+                    }
+                }
+                if live.state == .live && live.userTranscript.isEmpty && live.modelTranscript.isEmpty {
+                    Text("Listening… speak naturally through your glasses or iPhone.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                if let tool = live.lastToolStatus, !tool.isEmpty {
+                    Label(tool, systemImage: "wrench.and.screwdriver")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var symbolName: String {
+        switch live.state {
+        case .live: return "waveform.circle.fill"
+        case .connecting: return "antenna.radiowaves.left.and.right"
+        case .error: return "exclamationmark.triangle.fill"
+        case .off: return "sparkles"
+        }
+    }
+
+    private var accentColor: Color {
+        switch live.state {
+        case .live: return .purple
+        case .connecting: return .orange
+        case .error: return .red
+        case .off: return .secondary
+        }
+    }
+
+    private var subtitle: String {
+        switch live.state {
+        case .off: return "Full-duplex voice · \(selectedVoice)"
+        case .connecting: return "Connecting to EVO-X1…"
+        case .live: return live.isSpeaking ? "Speaking · \(live.activeVoice)" : "Listening · \(live.activeVoice)"
+        case .error: return "Unable to connect"
+        }
+    }
+
+    private var subtitleColor: Color {
+        if case .error = live.state { return .red }
+        if live.state == .live { return .purple }
+        return .secondary
     }
 }
 

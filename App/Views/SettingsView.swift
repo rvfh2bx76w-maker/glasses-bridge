@@ -15,6 +15,7 @@ struct SettingsView: View {
     @AppStorage("handsFree") private var handsFree = true
     @AppStorage(VoiceSettings.voiceKey) private var voiceID = ""
     @AppStorage(VoiceSettings.rateKey) private var rate = 0.52
+    @AppStorage(GeminiLiveController.voiceKey) private var geminiLiveVoice = GeminiLiveController.defaultVoice
     @State private var confirmClear = false
     @FocusState private var hostFocused: Bool
 
@@ -87,6 +88,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(connection.endpoints.control.absoluteString)
                     Text(connection.endpoints.media.absoluteString)
+                    Text(connection.endpoints.live.absoluteString)
                     Text(connection.endpoints.health.absoluteString)
                     Text(connection.endpoints.jobs().absoluteString)
                 }
@@ -184,6 +186,11 @@ struct SettingsView: View {
                 voice.say("This is how Glasses Bridge sounds.", interrupt: true)
             } label: {
                 Label("Test voice", systemImage: "speaker.wave.2")
+            }
+            Picker("Gemini Live voice", selection: $geminiLiveVoice) {
+                ForEach(GeminiLiveController.voices, id: \.self) { name in
+                    Text(name).tag(name)
+                }
             }
         }
     }

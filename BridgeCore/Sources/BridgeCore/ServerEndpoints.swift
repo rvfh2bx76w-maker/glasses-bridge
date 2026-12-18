@@ -1,8 +1,8 @@
 import Foundation
 
 /// Every server address comes from one setting: the host (name and port).
-/// wss://HOST/glasses (media), wss://HOST/control (commands), https://HOST/health,
-/// https://HOST/jobs.json and https://HOST/<image path>.
+/// wss://HOST/glasses (media), wss://HOST/control (commands), wss://HOST/live (Gemini Live voice),
+/// https://HOST/health, https://HOST/jobs.json and https://HOST/<image path>.
 public struct ServerEndpoints: Equatable, Sendable {
     public static let defaultHost = "evo-x1.taild0def2.ts.net:8796"
     /// The old controls port. The server now serves everything on one port.
@@ -21,6 +21,7 @@ public struct ServerEndpoints: Equatable, Sendable {
 
     public var media: URL { URL(string: "wss://\(host)/glasses")! }
     public var control: URL { URL(string: "wss://\(host)/control")! }
+    public var live: URL { URL(string: "wss://\(host)/live")! }
     public var health: URL { URL(string: "https://\(host)/health")! }
     public var base: URL { URL(string: "https://\(host)")! }
 

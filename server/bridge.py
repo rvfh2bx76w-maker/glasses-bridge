@@ -2,6 +2,7 @@
 
   wss://HOST/glasses   media from the phone (video, photos, Read screen)   receiver.py
   wss://HOST/control   commands and speech (wake, buttons, list-it, ...)   conductor.py + flow.py
+  wss://HOST/live      Gemini Live voice (mic and camera in, voice and tools out)   gemini_live.py
   GET  /health         is it up (anyone); full detail for allowed logins
   GET  /jobs.json      the job history (jobs.py);  /jobs/<id>/<file>  job pictures
   GET  /               live page (picture, Read screen);  /conductor  control traffic
@@ -18,9 +19,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import logutil, wsproto, receiver, conductor, jobs, desk  # noqa: E402
+import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live  # noqa: E402
 
-VERSION = "0.5.3"
+VERSION = "0.6.0"
 CONFIG = receiver.CONFIG
 HOST = os.environ.get("GB_HOST", CONFIG.get("host", "127.0.0.1"))
 PORT = int(os.environ.get("GB_PORT", CONFIG.get("port", 8796)))
@@ -95,6 +96,7 @@ class Bridge:
         self.c.on_read_screen = self.read_screen
         self.c.session.on_external = self._external   # "read the screen" said after a wake
         self.c.welcome = self.welcome
+        self.live = gemini_live.LiveBridge(self)
         if os.environ.get("GB_FAST"):       # tests only: shorter waits
             st = self.c.session.s
             st.send_grace, st.describe_silence, st.heartbeat_first = 0.3, 1.0, 60.0
@@ -117,7 +119,7 @@ class Bridge:
                 for k, v in self.c.session.modules.items()]
         mods.append({"id": "read-screen", "title": "Read screen", "ready": True})
         return {"server_version": VERSION, "modules": mods,
-                "features": ["jobs", "say", "read-screen", "health", "welcome"]}
+                "features": ["jobs", "say", "read-screen", "health", "welcome", "live"]}
 
     def need_video(self):
         if self.loop:
@@ -167,7 +169,8 @@ class Bridge:
                  phase=self.c.session.phase,
                  screen=receiver.SCREEN.get("state"),
                  checks={"ffmpeg": bool(receiver.find_ffmpeg()), "disk_free_gb": free},
-                 jobs=len(self.book.jobs))
+                 jobs=len(self.book.jobs),
+                 live={"active": self.live.active})
         return h
 
     # ------------------------------------------------------------------ HTTP
@@ -197,6 +200,10 @@ class Bridge:
             if not ok:
                 log(f"refused {p} from login={login or '-'}")
                 return await http(writer, 403, "text/plain", "This Tailscale login isn't allowed.\n")
+            if p == "/live":
+                if headers.get("upgrade", "").lower() != "websocket":
+                    return await http(writer, 400, "text/plain", "Use a WebSocket upgrade for /live.\n")
+                return await self.live.handle(reader, writer, headers, login)
             if p == "/desk/state.json":
                 return await http(writer, 200, "application/json",
                                   json.dumps(self.desk_state(), ensure_ascii=False, default=str), cors)

@@ -1,0 +1,386 @@
+"""Gemini Live voice for the glasses: the iPhone's /live socket <-> Gemini BidiGenerateContent.
+
+The phone sends microphone audio (and camera stills); this module relays them to Gemini Live and
+sends Gemini's spoken answer back. Gemini can also call three tools, which run here on EVO-X1:
+start_module, read_screen, get_status.
+
+iPhone -> EVO-X1 (wss://HOST/live)
+  binary  0x01 + PCM16 16 kHz mono LE         microphone
+  binary  0x02 + JPEG                          camera still
+  text    {"type":"start","voice":?,"model":?}  connect to Gemini and send setup
+  text    {"type":"text","text":"..."}          typed words
+  text    {"type":"stop"}                       hang up Gemini cleanly
+EVO-X1 -> iPhone
+  binary  0x03 + PCM16 24 kHz mono LE          Gemini's voice
+  text    ready{model,voice} | transcript{role,text} | interrupted | turn_complete
+          | tool{name,status,summary} | error{message} | go_away{detail} | stopped
+
+Standard library only (wsclient.py dials out; wsproto.py is the server side). The API key comes
+from env GEMINI_API_KEY, else the estate vault (models.json provider "gemini", key_secret). It is
+sent in the x-goog-api-key header and never logged.
+"""
+import asyncio, base64, json, os, re
+
+import logutil, wsproto, wsclient, router
+
+DEFAULT_URL = ("wss://generativelanguage.googleapis.com/ws/"
+               "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+DEFAULT_MODEL = "gemini-live-1"
+DEFAULT_VOICE = "Aoede"
+DEFAULT_INSTRUCTION = (
+    "You are the voice assistant in Mike's Meta glasses. You hear him and, when he sends pictures, "
+    "see what he sees. Keep spoken replies short and natural: one or two sentences, no lists, no "
+    "markdown. You can start the glasses modules list-it, list-a-pile, make-a-part and concierge "
+    "with start_module, read the text on a screen he is looking at with read_screen, and tell him "
+    "what the glasses are doing and how his recent jobs went with get_status. Use a tool when he "
+    "asks for one of those things; otherwise just talk. If you are unsure what he wants, ask one "
+    "short question.")
+MODULES = ("list-it", "list-a-pile", "make-a-part", "concierge")
+NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+TOOLS = [{"functionDeclarations": [
+    {"name": "start_module",
+     "description": "Start one of the glasses modules: list-it (list one item for sale), "
+                    "list-a-pile (list a batch), make-a-part (design a 3D-printed part), "
+                    "concierge (ask for help with anything else).",
+     "parameters": {"type": "OBJECT",
+                    "properties": {"module": {"type": "STRING", "enum": list(MODULES)}},
+                    "required": ["module"]}},
+    {"name": "read_screen",
+     "description": "Read the text on the screen the glasses camera is looking at. The text is "
+                    "spoken to Mike when it is ready."},
+    {"name": "get_status",
+     "description": "Current phase of the glasses, the active module, and the most recent jobs."},
+]}]
+
+
+def log(msg):
+    logutil.log("live", msg)
+
+
+def live_config():
+    try:
+        return router.config().get("live") or {}
+    except Exception:
+        return {}
+
+
+def provider_config(live):
+    try:
+        return router.config().get("providers", {}).get(live.get("provider", "gemini")) or {}
+    except Exception:
+        return {}
+
+
+def ws_url(live):
+    return os.environ.get("GB_GEMINI_LIVE_URL") or live.get("ws_url") or DEFAULT_URL
+
+
+def api_key(live):
+    """Env first (tests, one-off runs), then the estate vault. Raises RuntimeError without the key."""
+    k = os.environ.get("GEMINI_API_KEY")
+    if k:
+        return k
+    name = provider_config(live).get("key_secret") or "GEMINI_API_KEY"
+    try:
+        k = router.secret(name)
+    except Exception as e:                       # never echo the exception text: it may name paths
+        raise RuntimeError(f"no Gemini key available ({type(e).__name__})")
+    if not k:
+        raise RuntimeError("no Gemini key available")
+    return k
+
+
+def clean_name(value, default):
+    v = str(value or "").strip()
+    if v.startswith("models/"):
+        v = v[len("models/"):]
+    return v if NAME_OK.match(v) else default
+
+
+def setup_message(model, voice, instruction):
+    return {"setup": {
+        "model": f"models/{model}",
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "systemInstruction": {"parts": [{"text": instruction}]},
+        "tools": TOOLS}}
+
+
+class LiveBridge:
+    """Owns the /live sessions for one Bridge."""
+
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.sessions = set()
+
+    @property
+    def count(self):
+        return sum(1 for s in self.sessions if s.g is not None)
+
+    @property
+    def active(self):
+        return self.count > 0
+
+    async def handle(self, reader, writer, headers, login):
+        s = LiveSession(self, reader, writer, headers, login)
+        self.sessions.add(s)
+        try:
+            await s.run()
+        finally:
+            self.sessions.discard(s)
+
+    # ------------------------------------------------------------------ tools (run here)
+    async def run_tool(self, name, args):
+        """-> (result dict, summary). A result with an "error" key counts as a failed tool."""
+        b = self.bridge
+        args = args if isinstance(args, dict) else {}
+        if name == "start_module":
+            mod = str(args.get("module") or "").strip().lower().replace("_", "-")
+            known = set(b.c.session.modules)
+            if mod not in MODULES or mod not in known:
+                return {"error": f"unknown module '{mod[:40]}'; use one of: "
+                                 f"{', '.join(m for m in MODULES if m in known)}"}, "unknown module"
+            await b.c.on_text(json.dumps({"type": "cmd",
+                                          "payload": {"name": "module", "arg": mod}}).encode())
+            s = b.c.session
+            return {"started": mod, "phase": s.phase, "module": s.module}, f"started {mod}"
+        if name == "read_screen":
+            import receiver
+            if receiver.current["sess"] is None:
+                return {"error": "The video link to EVO-X1 isn't connected yet."}, "no video link"
+            previous = receiver.SCREEN.get("text") if receiver.SCREEN.get("state") == "done" else None
+            asyncio.get_running_loop().create_task(b.read_screen())
+            out = {"started": True,
+                   "note": "Capturing the screen now. The text will be spoken when it is ready."}
+            if previous:
+                out["previous_screen_text"] = str(previous)[:400]
+            return out, "reading the screen"
+        if name == "get_status":
+            s = b.c.session
+            jobs = [{k: j.get(k) for k in ("id", "module", "title", "status")} for j in b.book.list(5)]
+            return {"phase": s.phase, "module": s.module, "waiting": b.book.needs(),
+                    "recent_jobs": jobs}, f"phase {s.phase}"
+        return {"error": f"unknown tool '{str(name)[:40]}'"}, "unknown tool"
+
+
+class LiveSession:
+    def __init__(self, live, reader, writer, headers, login):
+        self.live, self.reader, self.writer = live, reader, writer
+        self.headers, self.login = headers, login
+        self.g = None                       # wsclient.WSClient to Gemini, once connected
+        self.ready = False                  # Gemini sent setupComplete
+        self.model, self.voice = DEFAULT_MODEL, DEFAULT_VOICE
+        self.tasks = set()
+        self._wlock = asyncio.Lock()
+        self._gone = False
+
+    # ------------------------------------------------------------------ phone side
+    async def _phone(self, op, payload):
+        if self._gone:
+            return
+        async with self._wlock:
+            try:
+                self.writer.write(wsproto.frame(op, payload))
+                await self.writer.drain()
+            except (ConnectionError, RuntimeError):
+                self._gone = True
+
+    async def tell(self, type_, **kw):
+        await self._phone(0x1, json.dumps({"type": type_, **kw}, ensure_ascii=False).encode())
+
+    async def run(self):
+        await wsproto.handshake(self.writer, self.headers)
+        log(f"phone connected on /live ({self.login or '-'})")
+        try:
+            while True:
+                op, data = await wsproto.read_frame(self.reader)
+                if op == 0x8:
+                    break
+                if op == 0x9:
+                    await self._phone(0xA, data)
+                elif op == 0x1:
+                    await self.on_text(data)
+                elif op == 0x2:
+                    await self.on_binary(data)
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+            pass
+        finally:
+            await self.shutdown()
+            log("phone left /live")
+
+    async def on_text(self, data):
+        try:
+            msg = json.loads(data)
+        except ValueError:
+            return
+        if not isinstance(msg, dict):
+            return
+        t = msg.get("type")
+        if t == "start":
+            await self.start(msg)
+        elif t == "text":
+            text = str(msg.get("text") or "").strip()
+            if text:
+                await self.to_gemini({"realtimeInput": {"text": text}})
+        elif t == "stop":
+            await self.stop()
+
+    async def on_binary(self, data):
+        if len(data) < 2:
+            return
+        kind, body = data[0], data[1:]
+        if kind == 0x01:
+            media = {"audio": {"mimeType": "audio/pcm;rate=16000"}}
+            key = "audio"
+        elif kind == 0x02:
+            media, key = {"video": {"mimeType": "image/jpeg"}}, "video"
+        else:
+            return
+        media[key]["data"] = base64.b64encode(body).decode()
+        await self.to_gemini({"realtimeInput": media})
+
+    # ------------------------------------------------------------------ Gemini side
+    async def to_gemini(self, obj, force=False):
+        g = self.g
+        if g is None or not (self.ready or force):
+            return False                     # nothing to send to yet: drop, as a mic would
+        try:
+            await g.send_text(json.dumps(obj))
+            return True
+        except wsclient.WSError as e:
+            await self.gemini_lost(g, f"send failed: {e}")
+            return False
+
+    async def start(self, msg):
+        if self.g is not None:
+            if self.ready:
+                await self.tell("ready", model=self.model, voice=self.voice)
+            return
+        live = live_config()
+        self.model = clean_name(msg.get("model"), clean_name(live.get("model"), DEFAULT_MODEL))
+        self.voice = clean_name(msg.get("voice"), clean_name(live.get("voice"), DEFAULT_VOICE))
+        try:
+            key = await asyncio.get_running_loop().run_in_executor(None, api_key, live)
+            g = await wsclient.connect(ws_url(live), headers={"x-goog-api-key": key})
+        except (RuntimeError, wsclient.WSError) as e:
+            log(f"could not reach Gemini Live: {e}")
+            await self.tell("error", message=f"Could not reach Gemini Live: {e}")
+            return
+        self.g, self.ready = g, False
+        t = asyncio.get_running_loop().create_task(self.pump(g))
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+        instruction = live.get("system_instruction") or DEFAULT_INSTRUCTION
+        log(f"gemini live connected: model={self.model} voice={self.voice}")
+        await self.to_gemini(setup_message(self.model, self.voice, instruction), force=True)
+
+    async def stop(self):
+        g, self.g, self.ready = self.g, None, False
+        if g is not None:
+            await g.close(1000, "")
+            log("gemini live closed by the phone")
+        await self.tell("stopped")
+
+    async def gemini_lost(self, g, why):
+        if self.g is not g:
+            return
+        self.g, self.ready = None, False
+        log(f"gemini live ended: {why}")
+        await self.tell("error", message=f"Gemini Live ended: {why}")
+        try:
+            await g.close(1000, "")
+        except Exception:
+            pass
+
+    async def pump(self, g):
+        """Read Gemini until it hangs up; relay what it says."""
+        try:
+            while True:
+                op, data = await g.recv()
+                if op == 0x8:
+                    await self.gemini_lost(g, f"closed by Gemini ({g.close_code or '-'} {g.close_reason[:120]})".strip())
+                    return
+                try:
+                    msg = json.loads(data)        # Gemini Live sends JSON in binary frames too
+                except ValueError:
+                    continue
+                if isinstance(msg, dict):
+                    await self.on_gemini(msg)
+        except wsclient.WSError as e:
+            await self.gemini_lost(g, str(e))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                    # a bad message must not drop the call
+            log(f"gemini pump error: {e!r}")
+            await self.gemini_lost(g, "internal error")
+
+    async def on_gemini(self, msg):
+        if "setupComplete" in msg:
+            self.ready = True
+            await self.tell("ready", model=self.model, voice=self.voice)
+        sc = msg.get("serverContent")
+        if isinstance(sc, dict):
+            for part in ((sc.get("modelTurn") or {}).get("parts") or []):
+                inline = part.get("inlineData") if isinstance(part, dict) else None
+                if inline and str(inline.get("mimeType", "")).startswith("audio/pcm") and inline.get("data"):
+                    try:
+                        pcm = base64.b64decode(inline["data"])
+                    except ValueError:
+                        continue
+                    await self._phone(0x2, b"\x03" + pcm)
+            for field, role in (("inputTranscription", "user"), ("outputTranscription", "model")):
+                tr = sc.get(field)
+                if isinstance(tr, dict) and tr.get("text"):
+                    await self.tell("transcript", role=role, text=tr["text"])
+            if sc.get("interrupted"):
+                await self.tell("interrupted")
+            if sc.get("turnComplete"):
+                await self.tell("turn_complete")
+        tc = msg.get("toolCall")
+        if isinstance(tc, dict) and tc.get("functionCalls"):
+            t = asyncio.get_running_loop().create_task(self.run_tools(tc["functionCalls"]))
+            self.tasks.add(t)
+            t.add_done_callback(self.tasks.discard)
+        if "goAway" in msg:
+            ga = msg["goAway"]
+            await self.tell("go_away", detail=(ga.get("timeLeft") if isinstance(ga, dict) else None) or "")
+
+    async def run_tools(self, calls):
+        responses = []
+        for fc in calls:
+            if not isinstance(fc, dict):
+                continue
+            name = str(fc.get("name") or "")
+            await self.tell("tool", name=name, status="running", summary="")
+            try:
+                result, summary = await self.live.run_tool(name, fc.get("args"))
+                status = "error" if isinstance(result, dict) and "error" in result else "done"
+            except Exception as e:
+                log(f"tool {name} failed: {e!r}")
+                result, summary, status = {"error": f"{type(e).__name__}: {e}"[:200]}, "failed", "error"
+            await self.tell("tool", name=name, status=status, summary=summary)
+            responses.append({"id": fc.get("id"), "name": name, "response": {"result": result}})
+        if responses:
+            await self.to_gemini({"toolResponse": {"functionResponses": responses}})
+
+    # ------------------------------------------------------------------ end
+    async def shutdown(self):
+        g, self.g, self.ready = self.g, None, False
+        me = asyncio.current_task()
+        for t in list(self.tasks):
+            if t is not me:
+                t.cancel()
+        if g is not None:
+            try:
+                await g.close(1000, "")
+            except Exception:
+                pass
+        self._gone = True
+        try:
+            self.writer.close()
+        except Exception:
+            pass
