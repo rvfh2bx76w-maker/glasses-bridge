@@ -161,7 +161,7 @@ def test_live_end_to_end(stub, tmp_path):
             phone = await LiveLink.open(svc.port, "/live", LOGIN)
             await phone.say({"type": "start"})
             setup = (await mock.expect("setup"))["setup"]
-            assert setup["model"] == "models/gemini-live-1"
+            assert setup["model"] == "models/gemini-4-live"
             assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
             assert (setup["generationConfig"]["speechConfig"]["voiceConfig"]
                     ["prebuiltVoiceConfig"]["voiceName"]) == "Aoede"
@@ -170,7 +170,7 @@ def test_live_end_to_end(stub, tmp_path):
             names = {f["name"] for f in setup["tools"][0]["functionDeclarations"]}
             assert names == {"start_module", "read_screen", "get_status"}
             ready = await phone.get("ready")
-            assert ready["model"] == "gemini-live-1" and ready["voice"] == "Aoede"
+            assert ready["model"] == "gemini-4-live" and ready["voice"] == "Aoede"
             assert mock.headers.get("x-goog-api-key") == KEY
             assert f"key={KEY}" in mock.target
             code, body = await http_get(svc.port, "/health", LOGIN)
@@ -305,7 +305,7 @@ def test_start_overrides_and_validation(stub, tmp_path):
             await p2.say({"type": "start", "voice": 'x"}],"evil":[{"', "model": "../../etc"})
             await p2.get("ready")
             setup = (await mock.expect("setup"))["setup"]
-            assert setup["model"] == "models/gemini-live-1"
+            assert setup["model"] == "models/gemini-4-live"
             assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Aoede"
             await p2.close()
         finally:

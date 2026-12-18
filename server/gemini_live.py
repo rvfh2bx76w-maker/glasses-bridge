@@ -25,7 +25,7 @@ import logutil, wsproto, wsclient, router
 
 DEFAULT_URL = ("wss://generativelanguage.googleapis.com/ws/"
                "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
-DEFAULT_MODEL = "gemini-live-1"
+DEFAULT_MODEL = "gemini-4-live"
 DEFAULT_VOICE = "Aoede"
 DEFAULT_INSTRUCTION = (
     "You are the voice assistant in Mike's Meta glasses. You hear him and, when he sends pictures, "
@@ -77,18 +77,23 @@ def ws_url(live):
 
 
 def api_key(live):
-    """Env first (tests, one-off runs), then the estate vault. Raises RuntimeError without the key."""
-    k = os.environ.get("GEMINI_API_KEY")
-    if k:
-        return k
+    """Shared Tailnet Vault first in production (so stale OS env vars can't shadow it);
+    env first when GB_GEMINI_LIVE_URL is set (tests). Raises RuntimeError without the key."""
+    env_k = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if os.environ.get("GB_GEMINI_LIVE_URL") and env_k:
+        return env_k
     name = provider_config(live).get("key_secret") or "GEMINI_API_KEY"
     try:
-        k = router.secret(name)
+        k = (router.secret(name) or "").strip()
+        if k:
+            return k
     except Exception as e:                       # never echo the exception text: it may name paths
+        if env_k:
+            return env_k
         raise RuntimeError(f"no Gemini key available ({type(e).__name__})")
-    if not k:
-        raise RuntimeError("no Gemini key available")
-    return k
+    if env_k:
+        return env_k
+    raise RuntimeError("no Gemini key available")
 
 
 def clean_name(value, default):
