@@ -5,7 +5,7 @@
     "openrouter": {"base": "https://openrouter.ai/api/v1", "key_secret": "OPENROUTER_API_KEY", "timeout": 30},
     "gemini": {"base": "https://generativelanguage.googleapis.com/v1beta/openai", "key_secret": "GEMINI_API_KEY", "timeout": 45}
   },
-  "live": {"provider": "gemini", "model": "gemini-live-1", "voice": "Aoede"},
+  "live": {"provider": "gemini", "model": "gemini-4-live", "voice": "Aoede"},
   "default": {
     "intent": [{"provider": "estate", "model": "route:quick_tasks"}],
     "ask": [{"provider": "estate", "model": "auto"}]
