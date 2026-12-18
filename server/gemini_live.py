@@ -265,10 +265,14 @@ class LiveSession:
         self.voice = clean_name(msg.get("voice"), clean_name(live.get("voice"), DEFAULT_VOICE))
         try:
             key = await asyncio.get_running_loop().run_in_executor(None, api_key, live)
-            g = await wsclient.connect(ws_url(live), headers={"x-goog-api-key": key})
+            base_url = ws_url(live)
+            sep = "&" if "?" in base_url else "?"
+            dial_url = f"{base_url}{sep}key={key}"
+            g = await wsclient.connect(dial_url, headers={"x-goog-api-key": key})
         except (RuntimeError, wsclient.WSError) as e:
-            log(f"could not reach Gemini Live: {e}")
-            await self.tell("error", message=f"Could not reach Gemini Live: {e}")
+            msg = str(e).replace(key, "[redacted]") if "key" in locals() and key else str(e)
+            log(f"could not reach Gemini Live: {msg}")
+            await self.tell("error", message=f"Could not reach Gemini Live: {msg}")
             return
         self.g, self.ready = g, False
         t = asyncio.get_running_loop().create_task(self.pump(g))

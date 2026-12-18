@@ -171,8 +171,8 @@ def test_live_end_to_end(stub, tmp_path):
             assert names == {"start_module", "read_screen", "get_status"}
             ready = await phone.get("ready")
             assert ready["model"] == "gemini-live-1" and ready["voice"] == "Aoede"
-            assert mock.headers.get("x-goog-api-key") == KEY            # key in a header, not the URL
-            assert KEY not in mock.target
+            assert mock.headers.get("x-goog-api-key") == KEY
+            assert f"key={KEY}" in mock.target
             code, body = await http_get(svc.port, "/health", LOGIN)
             assert json.loads(body)["live"] == {"active": True}
 
