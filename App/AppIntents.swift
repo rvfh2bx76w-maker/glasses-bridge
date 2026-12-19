@@ -78,6 +78,30 @@ struct StopGlassesIntent: AppIntent {
     }
 }
 
+struct TalkToAGYIntent: AppIntent {
+    static var title: LocalizedStringResource = "Talk to Antigravity"
+    static var description = IntentDescription("Starts a live 2-way voice conversation with the open Antigravity thread on Helios.")
+    static var openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        try await runCommand(.module("voice-agy"))
+        return .result()
+    }
+}
+
+struct TalkToHermesIntent: AppIntent {
+    static var title: LocalizedStringResource = "Talk to Hermes"
+    static var description = IntentDescription("Starts a live 2-way voice conversation with the open Hermes thread on Helios.")
+    static var openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        try await runCommand(.module("voice-hermes"))
+        return .result()
+    }
+}
+
 struct GlassesShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: WakeGlassesIntent(),
@@ -86,6 +110,12 @@ struct GlassesShortcuts: AppShortcutsProvider {
         AppShortcut(intent: ReadScreenIntent(),
                     phrases: ["Read the screen with \(.applicationName)", "\(.applicationName) read screen"],
                     shortTitle: "Read screen", systemImageName: "text.viewfinder")
+        AppShortcut(intent: TalkToAGYIntent(),
+                    phrases: ["Talk to Antigravity with \(.applicationName)", "\(.applicationName) Antigravity"],
+                    shortTitle: "Talk to AGY", systemImageName: "waveform.circle")
+        AppShortcut(intent: TalkToHermesIntent(),
+                    phrases: ["Talk to Hermes with \(.applicationName)", "\(.applicationName) Hermes"],
+                    shortTitle: "Talk to Hermes", systemImageName: "bubble.left.and.text.bubble.right")
         AppShortcut(intent: ListItIntent(),
                     phrases: ["List it with \(.applicationName)", "\(.applicationName) list it"],
                     shortTitle: "List it", systemImageName: "tag")

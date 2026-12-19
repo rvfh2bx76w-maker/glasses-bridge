@@ -119,6 +119,25 @@ class Conductor:
     async def run_call(self, kind, module, payload):
         loop = asyncio.get_running_loop()
         mod = self.session.modules.get(module, {})
+        if kind in ("voice_start", "voice_turn", "voice_poll", "voice_switch", "voice_end"):
+            base = (mod.get("endpoint") or "").rstrip("/")
+            if not base:
+                ok, reply = False, {"error": "the Helios voice bridge endpoint isn't configured yet"}
+            else:
+                headers = await loop.run_in_executor(None, auth_headers, mod)
+                if kind == "voice_poll":
+                    key = payload.get("session_key") or ""
+                    ok, reply = await loop.run_in_executor(None, get_json, f"{base}/poll?session_key={key}", 10, headers)
+                else:
+                    suffix = kind.split("_", 1)[1]
+                    timeout = 180 if kind == "voice_turn" else 20
+                    ok, reply = await loop.run_in_executor(None, post_json, f"{base}/{suffix}", payload, timeout, headers)
+            if kind != "voice_poll" or (ok and (reply or {}).get("updates")):
+                log(f"{module} {kind} -> ok={ok}")
+            async with self.lock:
+                self.session.on_voice_reply(kind, ok, reply)
+                await self.dispatch()
+            return
         if kind == "classify":
             try:
                 res = await loop.run_in_executor(None, router.classify, module, mod.get("title", module),
@@ -420,6 +439,37 @@ def post(endpoint, type_, payload, timeout=900, headers=None):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return True, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:300].decode("utf-8", "replace")
+        return False, {"error": f"it answered {e.code}: {detail}"}
+    except Exception as e:
+        return False, {"error": f"it could not be reached ({type(e).__name__})"}
+
+
+def post_json(url, payload, timeout=30, headers=None):
+    """Plain JSON POST (used by the Helios live voice middle layer)."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return True, json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:300].decode("utf-8", "replace")
+        return False, {"error": f"it answered {e.code}: {detail}"}
+    except Exception as e:
+        return False, {"error": f"it could not be reached ({type(e).__name__})"}
+
+
+def get_json(url, timeout=10, headers=None):
+    """Plain JSON GET (used to poll the Helios live voice middle layer)."""
+    req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return True, json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         detail = e.read()[:300].decode("utf-8", "replace")
         return False, {"error": f"it answered {e.code}: {detail}"}

@@ -220,7 +220,9 @@ final class GeminiLiveController: NSObject, ObservableObject {
     private func releaseAudioSession() {
         guard audioActive else { return }
         audioActive = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     // MARK: AVAudioEngine (Capture + Playback)
@@ -273,7 +275,7 @@ final class GeminiLiveController: NSObject, ObservableObject {
             }
 
             guard convError == nil,
-                  status == .haveData || status == .endOfStream,
+                  status == .haveData || status == .inputRanDry || status == .endOfStream,
                   outBuffer.frameLength > 0,
                   let int16Ptr = outBuffer.int16ChannelData?[0] else {
                 return
