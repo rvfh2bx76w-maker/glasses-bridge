@@ -165,3 +165,51 @@ def module_for(text: str, modules: dict):
             if t == pn or t.startswith(pn + " ") or t.endswith(" " + pn):
                 return mid
     return None
+
+
+VOICE_EXIT = (
+    "hang up", "goodbye", "good bye", "bye", "bye bye", "end conversation",
+    "end voice", "end chat", "end call", "stop talking", "exit voice",
+    "close voice", "disconnect", "that's all for now", "thats all for now",
+)
+VOICE_NEW_CHAT = (
+    "new chat", "new conversation", "new thread", "fresh chat",
+    "start a new chat", "start new chat", "start a new conversation",
+)
+VOICE_SWITCH_HERMES = (
+    "switch to hermes", "talk to hermes", "hand off to hermes", "ask hermes",
+    "connect to hermes", "change to hermes", "use hermes",
+)
+VOICE_SWITCH_AGY = (
+    "switch to antigravity", "switch to agy", "talk to antigravity", "talk to agy",
+    "hand off to antigravity", "hand off to agy", "ask antigravity", "ask agy",
+    "connect to antigravity", "connect to agy", "change to antigravity", "change to agy",
+    "use antigravity", "use agy",
+)
+
+
+def _clean_voice_phrase(text: str) -> str:
+    t = norm(text)
+    t = re.sub(r"^(ok|okay|alright|all right|um|uh|hey|so|please)\s+", "", t)
+    t = re.sub(r"\s+(please|now|thanks|thank you)$", "", t)
+    return t
+
+
+def voice_exit(text: str) -> bool:
+    """True when the user wants to end a live 2-way voice session."""
+    return _clean_voice_phrase(text) in VOICE_EXIT
+
+
+def voice_new_chat(text: str) -> bool:
+    """True when the user wants to start a fresh thread in live voice mode."""
+    return _clean_voice_phrase(text) in VOICE_NEW_CHAT
+
+
+def voice_switch(text: str):
+    """Return 'hermes', 'antigravity', or None for a mid-conversation switch."""
+    t = _clean_voice_phrase(text)
+    if t in VOICE_SWITCH_HERMES:
+        return "hermes"
+    if t in VOICE_SWITCH_AGY:
+        return "antigravity"
+    return None

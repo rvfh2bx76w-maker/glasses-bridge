@@ -88,6 +88,7 @@ final class VoiceController: NSObject, ObservableObject {
     private var chimes: [String: AVAudioPlayer] = [:]
     private var audioListening = false
     private var releaseTask: Task<Void, Never>?
+    private var speakWatchdog: Task<Void, Never>?
 
     var handsFreeEnabled: Bool { UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true }
 
@@ -740,8 +741,9 @@ final class VoiceController: NSObject, ObservableObject {
             // Never speak over HFP: pause the phone recognizer and switch to media audio.
             stopPhoneRecognizer()
             resumePhoneAfterSpeech = true
-            useAudio(listening: false)
         }
+        // Always ensure media playback audio before TTS (e.g. after Gemini Live HFP).
+        useAudio(listening: false)
         lastSaid = t
         lastSaidAt = Date()
         let u = AVSpeechUtterance(string: t)
@@ -750,14 +752,27 @@ final class VoiceController: NSObject, ObservableObject {
         speaking = true
         holdAudio()
         synth.speak(u)
+        speakWatchdog?.cancel()
+        let maxSeconds = max(8.0, Double(t.count) * 0.12 + 4.0)
+        speakWatchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(maxSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.speaking else { return }
+            self.blog("speech", "TTS watchdog cleared wedged speaking state")
+            self.speaking = false
+            self.quietUntil = Date().addingTimeInterval(0.2)
+            if !self.audioListening { self.releaseAudioSoon() }
+        }
     }
 
     func stopSpeaking() {
+        speakWatchdog?.cancel()
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+        speaking = false
     }
 
     fileprivate func finishedSpeaking() {
         guard !synth.isSpeaking else { return }
+        speakWatchdog?.cancel()
         speaking = false
         quietUntil = Date().addingTimeInterval(0.4)
         if restartAfterSpeaking {

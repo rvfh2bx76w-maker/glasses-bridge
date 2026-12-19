@@ -51,5 +51,29 @@
     "readback_hint": "Say go to approve exactly this, tell me what to change, or say stop.",
     "go_confirm": "Approve exactly what I just read? Nothing else will be sent. Say yes to confirm.",
     "stop_say": "Stopped. Nothing was sent."
+  },
+  "voice-agy": {
+    "title": "Talk to AGY",
+    "say": "talk to Antigravity",
+    "mode": "live_voice",
+    "agent": "antigravity",
+    "phrases": ["talk to antigravity", "antigravity", "talk to agy", "agy", "ask antigravity", "ask agy", "voice mode", "start voice"],
+    "endpoint": "",
+    "photos": {"min": 0, "max": 0},
+    "needs_transcript": false,
+    "start_say": "Antigravity live voice. Talk normally; say switch to Hermes, new chat, or hang up.",
+    "stop_say": "Ending voice session."
+  },
+  "voice-hermes": {
+    "title": "Talk to Hermes",
+    "say": "talk to Hermes",
+    "mode": "live_voice",
+    "agent": "hermes",
+    "phrases": ["talk to hermes", "hermes", "ask hermes", "hey hermes"],
+    "endpoint": "",
+    "photos": {"min": 0, "max": 0},
+    "needs_transcript": false,
+    "start_say": "Hermes live voice. Talk normally; say switch to Antigravity, new chat, or hang up.",
+    "stop_say": "Ending voice session."
   }
 }

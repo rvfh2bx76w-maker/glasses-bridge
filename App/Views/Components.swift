@@ -86,6 +86,8 @@ func moduleSymbol(_ module: String) -> String {
     case "list-it": return "tag.fill"
     case "make-a-part": return "cube.fill"
     case "read-screen": return "text.viewfinder"
+    case "voice-agy": return "waveform.circle.fill"
+    case "voice-hermes": return "bubble.left.and.text.bubble.right.fill"
     default: return "sparkles"
     }
 }

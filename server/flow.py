@@ -30,6 +30,9 @@ class Settings:
     heartbeat_every = 30.0
     readback_park = 90.0         # no answer -> keep the draft, notify the iPhone
     confirm_timeout = 15.0
+    converse_endpoint_ms = 1800  # pause that ends one spoken turn in live 2-way voice
+    converse_idle = 900.0        # 15 min silence closes a live voice session
+    converse_poll = 2.0          # poll Helios middle layer for async thread updates
 
 
 class Session:
@@ -57,6 +60,12 @@ class Session:
         self.retake = False         # capturing replacement photos for an open job
         self.empty_describes = 0    # "done" with nothing heard, in a row
         self.submit_id = None       # one id per item, so a retry after a dropped link never makes a second job
+        self.voice_session_key = None
+        self.voice_agent = None
+        self.voice_thread_title = None
+        self.voice_busy = False
+        self.voice_last_activity = None
+        self.voice_next_poll = None
 
     def mod(self):
         return self.modules.get(self.module or "", {})
@@ -164,6 +173,8 @@ class Session:
             self._park("", by_link=True)
         elif ph == "choose":
             self._sleep()
+        elif ph == "converse":
+            self._end_converse("")
         elif ph == "confirm_go":
             self.phase = "readback"     # a yes must come live, after he hears the question again
             self.deadline = self.deadline_kind = None
@@ -198,22 +209,22 @@ class Session:
         verb = None
         if kind == "capture":
             if press == "doublePress":
-                verb = "wake" if self.phase == "idle" else "done"
+                verb = "wake" if self.phase == "idle" else ("hangup" if self.phase == "converse" else "done")
             elif press == "hold":
-                verb = "done"
+                verb = "hangup" if self.phase == "converse" else "done"
             elif press == "shortPress":
                 # A press never confirms: "go" needs a spoken yes, so in confirm_go it repeats the question.
                 verb = {"capture": "photo", "describe": "done", "readback": "repeat",
                         "confirm_go": "repeat", "choose": "default_module", "idle": "wake",
-                        "failed": "retry", "working": "status"}.get(self.phase)
+                        "failed": "retry", "working": "status", "converse": "repeat"}.get(self.phase)
         elif kind == "select":
             verb = {"idle": "wake", "choose": "default_module", "capture": "done", "describe": "done",
                     "readback": "repeat", "confirm_go": "repeat", "working": "status",
                     "failed": "retry"}.get(self.phase, "done")
         elif kind == "back":
-            verb = "no" if self.phase == "confirm_go" else "cancel"
+            verb = "no" if self.phase == "confirm_go" else ("hangup" if self.phase == "converse" else "cancel")
         elif kind == "nav":
-            verb = "repeat" if self.phase in ("readback", "confirm_go") else ("undo" if self.phase == "capture" else None)
+            verb = "repeat" if self.phase in ("readback", "confirm_go", "converse") else ("undo" if self.phase == "capture" else None)
         elif kind == "button":
             verb = "wake" if self.phase == "idle" else "status"
         if verb:
@@ -232,6 +243,9 @@ class Session:
             return
         if seq is not None and seq == self.consumed_seq:
             return                       # already acted on this utterance's partial
+        if self.phase == "converse":
+            self._converse_speech(text, final)
+            return
         if self.phase == "describe":
             self._describe_speech(text, final)
             return
@@ -318,6 +332,15 @@ class Session:
         self.state()
 
     def tick(self):
+        if self.phase == "converse":
+            now = self.clock()
+            if self.voice_last_activity and now - self.voice_last_activity >= self.s.converse_idle:
+                self._end_converse("Ending voice session after inactivity.")
+                return
+            if self.voice_session_key and not self.voice_busy and (self.voice_next_poll is None or now >= self.voice_next_poll):
+                self.voice_next_poll = now + self.s.converse_poll
+                self.calls.append(("voice_poll", self.module, {"session_key": self.voice_session_key}))
+            return
         if self.deadline is None or self.clock() < self.deadline:
             return
         kind = self.deadline_kind
@@ -371,7 +394,11 @@ class Session:
             return self.state()
         if verb == "default_module":
             return self._start_module(self._default_module())
+        if verb == "hangup" and ph == "converse":
+            return self._end_converse()
         if verb == "cancel":
+            if ph == "converse":
+                return self._end_converse()
             return self._cancel()
         if verb == "repeat":
             if ph == "readback" and self.readback:
@@ -556,6 +583,8 @@ class Session:
         self._reset()
         self.photos = keep_photos
         self.module, self.phase = mid, "capture"
+        if m.get("mode") == "live_voice":
+            return self._start_converse(mid, quiet=quiet)
         if not m.get("photos", {}).get("max", 8):
             # A voice-only module (the concierge): no photos, straight to "tell me what to do".
             if not quiet:
@@ -689,6 +718,10 @@ class Session:
             msg = f"{m.get('title')}: {len(self.photos)} photos so far."
         elif ph == "describe":
             msg = "Listening to your description. Say done when finished."
+        elif ph == "converse":
+            who = "Hermes" if self.voice_agent == "hermes" else "Antigravity"
+            extra = f", thread {self.voice_thread_title}" if self.voice_thread_title else ""
+            msg = f"Live voice with {who}{extra}. Say switch to switch agents, new chat, or hang up."
         elif ph == "working":
             secs = int(self.clock() - (self.work_started or self.clock()))
             msg = f"{m.get('title')} is working, {secs} seconds so far."
@@ -705,6 +738,7 @@ class Session:
             "choose": "Say " + self._choices() + ".",
             "capture": "Say photo, or press capture. Hold capture or say done when finished. Say scratch that to drop the last one.",
             "describe": "Just talk. Say done, or stop talking for a few seconds, when finished.",
+            "converse": "Talk normally. Say switch to Hermes, switch to Antigravity, new chat, repeat, or hang up.",
             "working": "Say status, or cancel.",
             "readback": "Say go, stop, later, repeat, or change the price to an amount.",
             "confirm_go": "Say yes to confirm, or no.",
@@ -775,4 +809,126 @@ class Session:
         self.emit("stream", on=False)
         self._reset()
         self.listen(LISTEN_OFF)
+        self.state()
+
+    # ------------------------------------------------------------------ live 2-way voice
+    def _start_converse(self, mid, quiet=False):
+        m = self.modules.get(mid, {})
+        self.module = mid
+        self.phase = "converse"
+        self.voice_agent = m.get("agent") or "antigravity"
+        self.voice_session_key = f"gv-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        self.voice_thread_title = None
+        self.voice_busy = True
+        self.voice_last_activity = self.clock()
+        self.voice_next_poll = self.clock() + self.s.converse_poll
+        self.emit("stream", on=False)
+        self.chime("listen")
+        if not quiet:
+            self.say(m.get("start_say") or f"Connected to {m.get('title', mid)}. Talk normally; say hang up to end.")
+        self.listen(LISTEN_DICTATE, endpoint_ms=self.s.converse_endpoint_ms)
+        self.calls.append(("voice_start", mid, {"agent": self.voice_agent, "session_key": self.voice_session_key}))
+        self.state()
+
+    def _converse_speech(self, text, final):
+        if not final:
+            self.partial = text
+            self.voice_last_activity = self.clock()
+            return
+        self.partial = ""
+        self.voice_last_activity = self.clock()
+        if intents.voice_exit(text):
+            return self._end_converse()
+        cmd = intents.command(text, {"cancel", "stop", "repeat", "status", "help"})
+        if cmd in ("cancel", "stop"):
+            return self._end_converse()
+        if cmd in ("repeat", "status", "help"):
+            return self._verb(cmd)
+        if intents.voice_new_chat(text):
+            self.voice_busy = True
+            self.say("Starting a new chat.")
+            self.calls.append(("voice_switch", self.module, {
+                "session_key": self.voice_session_key,
+                "agent": self.voice_agent,
+                "new_chat": True,
+            }))
+            self.state()
+            return
+        target = intents.voice_switch(text)
+        if target:
+            self.voice_agent = target
+            self.voice_busy = True
+            label = "Hermes" if target == "hermes" else "Antigravity"
+            self.say(f"Switching to {label}.")
+            self.calls.append(("voice_switch", self.module, {
+                "session_key": self.voice_session_key,
+                "agent": target,
+            }))
+            self.state()
+            return
+        self.text_parts = [text]
+        self.voice_busy = True
+        self.calls.append(("voice_turn", self.module, {
+            "session_key": self.voice_session_key,
+            "agent": self.voice_agent,
+            "text": text,
+        }))
+        self.listen(LISTEN_DICTATE, endpoint_ms=self.s.converse_endpoint_ms)
+        self.state()
+
+    def _end_converse(self, message=None):
+        if self.voice_session_key and self.module:
+            self.calls.append(("voice_end", self.module, {"session_key": self.voice_session_key}))
+        self.chime("end")
+        self.say(message or self.mod().get("stop_say") or "Ending voice session.")
+        self._sleep()
+
+    def on_voice_reply(self, kind: str, ok: bool, reply: dict):
+        """Handle responses from the Helios live voice middle layer."""
+        if self.phase != "converse":
+            return
+        if kind != "voice_poll":
+            self.voice_busy = False
+        self.voice_next_poll = self.clock() + self.s.converse_poll
+        if not ok:
+            if kind == "voice_poll":
+                return
+            err = (reply or {}).get("error") or "the voice bridge did not answer"
+            self.chime("error")
+            self.say(f"Voice bridge error: {err}. Say retry, or hang up.")
+            self.listen(LISTEN_DICTATE, endpoint_ms=self.s.converse_endpoint_ms)
+            self.state()
+            return
+        data = reply or {}
+        if data.get("agent"):
+            self.voice_agent = data["agent"]
+        if data.get("thread_title"):
+            self.voice_thread_title = data["thread_title"]
+        if data.get("session_key"):
+            self.voice_session_key = data["session_key"]
+        if kind == "voice_poll":
+            for item in data.get("updates") or []:
+                line = item.get("spoken") or item.get("text") or ""
+                if line:
+                    self.voice_last_activity = self.clock()
+                    self.say(line, interrupt=False)
+            self.state()
+            return
+        if kind in ("voice_start", "voice_switch"):
+            line = data.get("spoken") or ""
+            if line and kind == "voice_switch":
+                self.say(line, interrupt=False)
+            self.listen(LISTEN_DICTATE, endpoint_ms=self.s.converse_endpoint_ms)
+            self.state()
+            return
+        # voice_turn
+        self.voice_last_activity = self.clock()
+        spoken = data.get("spoken") or data.get("reply") or ""
+        if spoken:
+            self.say(spoken, interrupt=False)
+        for item in data.get("queued_updates") or []:
+            line = item.get("spoken") or item.get("text") or ""
+            if line:
+                self.say(line, interrupt=False)
+        self.listen(LISTEN_DICTATE, endpoint_ms=self.s.converse_endpoint_ms)
         self.state()
