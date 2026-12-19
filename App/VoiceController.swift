@@ -757,7 +757,7 @@ final class VoiceController: NSObject, ObservableObject {
         speakWatchdog = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(maxSeconds * 1_000_000_000))
             guard !Task.isCancelled, let self, self.speaking else { return }
-            self.blog("speech", "TTS watchdog cleared wedged speaking state")
+            blog("speech", "TTS watchdog cleared wedged speaking state")
             self.speaking = false
             self.quietUntil = Date().addingTimeInterval(0.2)
             if !self.audioListening { self.releaseAudioSoon() }
