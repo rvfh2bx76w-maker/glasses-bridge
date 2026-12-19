@@ -76,6 +76,7 @@ final class GeminiLiveController: NSObject, ObservableObject {
     private var userTurnEnded = true
     private var modelTurnEnded = true
     private var audioActive = false
+    private var receivedFirstPlaybackChunk = false
 
     // MARK: Public API
 
@@ -101,6 +102,7 @@ final class GeminiLiveController: NSObject, ObservableObject {
         modelTurnEnded = true
         isSpeaking = false
         pendingBuffers = 0
+        receivedFirstPlaybackChunk = false
         state = .connecting
         blog("live", "starting Gemini Live (\(voice)) -> \(url.absoluteString)")
 
@@ -284,6 +286,9 @@ final class GeminiLiveController: NSObject, ObservableObject {
             let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
             let rawBytes = Data(bytes: int16Ptr, count: byteCount)
             for frame in accumulator.appendAndDrain(rawBytes) {
+                if accumulator.markFirstFrameSent() {
+                    blog("live", "first mic PCM frame sent (\(frame.count - 1) B)")
+                }
                 task.send(.data(frame)) { _ in }
             }
         }
@@ -291,6 +296,7 @@ final class GeminiLiveController: NSObject, ObservableObject {
         engine.prepare()
         try engine.start()
         player.play()
+        blog("live", "mic capture started (\(Int(inputFmt.sampleRate)) Hz, \(inputFmt.channelCount) ch -> 16 kHz Int16)")
 
         self.audioEngine = engine
         self.playerNode = player
@@ -298,6 +304,10 @@ final class GeminiLiveController: NSObject, ObservableObject {
     }
 
     private func playSpeakerPCM(_ pcmData: Data) {
+        if !receivedFirstPlaybackChunk {
+            receivedFirstPlaybackChunk = true
+            blog("live", "first playback PCM chunk arrived (\(pcmData.count) B)")
+        }
         guard let player = playerNode,
               let format = playbackFormat,
               let engine = audioEngine,
@@ -495,6 +505,7 @@ final class GeminiLiveController: NSObject, ObservableObject {
         playbackFormat = nil
         pendingBuffers = 0
         isSpeaking = false
+        receivedFirstPlaybackChunk = false
 
         releaseAudioSession()
     }
@@ -520,10 +531,19 @@ private final class MicChunkAccumulator: @unchecked Sendable {
     private let chunkSize: Int
     private let prefix: UInt8
     private var buffer = Data()
+    private var sentFirst = false
 
     init(chunkSize: Int, prefix: UInt8) {
         self.chunkSize = chunkSize
         self.prefix = prefix
+    }
+
+    func markFirstFrameSent() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if sentFirst { return false }
+        sentFirst = true
+        return true
     }
 
     func appendAndDrain(_ data: Data) -> [Data] {

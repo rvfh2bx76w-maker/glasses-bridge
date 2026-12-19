@@ -89,6 +89,7 @@ final class VoiceController: NSObject, ObservableObject {
     private var audioListening = false
     private var releaseTask: Task<Void, Never>?
     private var speakWatchdog: Task<Void, Never>?
+    private var speechGen = 0
 
     var handsFreeEnabled: Bool { UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true }
 
@@ -750,14 +751,16 @@ final class VoiceController: NSObject, ObservableObject {
         u.rate = VoiceSettings.rate
         u.voice = VoiceSettings.voice
         speaking = true
+        speechGen += 1
+        let gen = speechGen
         holdAudio()
         synth.speak(u)
         speakWatchdog?.cancel()
-        let maxSeconds = max(8.0, Double(t.count) * 0.12 + 4.0)
+        let maxSeconds = min(20.0, max(5.0, Double(t.count) * 0.08 + 3.0))
         speakWatchdog = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(maxSeconds * 1_000_000_000))
-            guard !Task.isCancelled, let self, self.speaking else { return }
-            self.blog("speech", "TTS watchdog cleared wedged speaking state")
+            guard !Task.isCancelled, let self, self.speechGen == gen, self.speaking else { return }
+            blog("speech", "TTS watchdog cleared wedged speaking state after \(String(format: "%.1f", maxSeconds))s")
             self.speaking = false
             self.quietUntil = Date().addingTimeInterval(0.2)
             if !self.audioListening { self.releaseAudioSoon() }
@@ -766,6 +769,8 @@ final class VoiceController: NSObject, ObservableObject {
 
     func stopSpeaking() {
         speakWatchdog?.cancel()
+        speakWatchdog = nil
+        speechGen += 1
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         speaking = false
     }
