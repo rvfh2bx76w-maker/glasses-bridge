@@ -32,6 +32,7 @@ final class AppModel: ObservableObject {
     private var readTimeout: Task<Void, Never>?
     private var streamForReadScreen = false
     private var streamForConductor = false
+    private var streamForLive = false
     private var helloTask: Task<Void, Never>?
     private var logForwarder: Task<Void, Never>?
     private var forwardedUpTo = Date.distantPast
@@ -67,6 +68,10 @@ final class AppModel: ObservableObject {
 
         glasses.media = connection.mediaSender
         glasses.onPhoto = { [weak self] data in self?.photoTaken(data) }
+        glasses.onLiveFrame = { [weak self] jpeg in
+            guard let self, self.live.state == .live, self.live.visionEnabled else { return }
+            self.live.sendJPEG(jpeg)
+        }
         glasses.onStats = { [weak self] in
             guard let self else { return }
             _ = self.connection.sendMedia("stats", self.glasses.statsPayload)
@@ -77,10 +82,14 @@ final class AppModel: ObservableObject {
             self.voice.sessionEnded()
             self.streamForConductor = false
             self.streamForReadScreen = false
+            self.streamForLive = false
         }
         glasses.onReadyChanged = { [weak self] ready in
             guard let self, ready else { return }
             Task { await self.voice.arm("glasses found") }
+            if self.live.state == .live && self.live.visionEnabled {
+                Task { await self.startLiveVisionIfNeeded() }
+            }
             self.setup.refreshSoon()
         }
 
@@ -98,9 +107,16 @@ final class AppModel: ObservableObject {
             self.voiceModeBeforeLive = self.voice.listenMode
             self.voice.stopSpeaking()
             self.voice.setListening("off")
+            if self.live.visionEnabled && self.glasses.glassesReady {
+                Task { await self.startLiveVisionIfNeeded() }
+            }
         }
         live.onAfterStop = { [weak self] in
             guard let self else { return }
+            if self.streamForLive && !self.streamForConductor && !self.readScreenBusy {
+                self.glasses.stopStream()
+            }
+            self.streamForLive = false
             if let prev = self.voiceModeBeforeLive, prev != "off" {
                 self.voice.setListening(prev)
             }
@@ -195,6 +211,34 @@ final class AppModel: ObservableObject {
     func toggleGeminiLive() {
         start()
         live.toggle(url: connection.endpoints.live, token: connection.token)
+    }
+
+    func toggleLiveVision() {
+        start()
+        live.visionEnabled.toggle()
+        blog("live", "vision \(live.visionEnabled ? "enabled" : "disabled")")
+        if live.visionEnabled {
+            Task { await startLiveVisionIfNeeded(announceIfUnavailable: true) }
+        } else if streamForLive && !streamForConductor && !readScreenBusy {
+            glasses.stopStream()
+            streamForLive = false
+        }
+    }
+
+    private func startLiveVisionIfNeeded(announceIfUnavailable: Bool = false) async {
+        guard live.visionEnabled else { return }
+        if glasses.streamRunning { return }
+        guard glasses.glassesReady else {
+            if announceIfUnavailable { announce.problem("Glasses not connected.") }
+            return
+        }
+        let r = await glasses.startStream()
+        if r == .running {
+            streamForLive = true
+            blog("live", "glasses camera stream started for live vision")
+        } else if announceIfUnavailable {
+            announceVideo(r)
+        }
     }
 
     /// A tapped answer to the conductor's question (same path as a spoken one).

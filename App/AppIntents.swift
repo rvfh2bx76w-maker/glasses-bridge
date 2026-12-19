@@ -67,8 +67,8 @@ struct MakeAPartIntent: AppIntent {
 }
 
 struct StopGlassesIntent: AppIntent {
-    static var title: LocalizedStringResource = "Stop glasses job"
-    static var description = IntentDescription("Stops what the glasses are doing. A finished draft is kept, never posted.")
+    static var title: LocalizedStringResource = "Stop"
+    static var description = IntentDescription("Stops the current glasses job.")
     static var openAppWhenRun: Bool = false
 
     @MainActor
@@ -78,44 +78,29 @@ struct StopGlassesIntent: AppIntent {
     }
 }
 
-struct TalkToAGYIntent: AppIntent {
-    static var title: LocalizedStringResource = "Talk to Antigravity"
-    static var description = IntentDescription("Starts a live 2-way voice conversation with the open Antigravity thread on Helios.")
-    static var openAppWhenRun: Bool = false
+struct StartLiveIntent: AppIntent {
+    static var title: LocalizedStringResource = "Start Gemini Live"
+    static var description = IntentDescription("Starts native Gemini Live voice with live Meta glasses vision.")
+    static var openAppWhenRun: Bool = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        try await runCommand(.module("voice-agy"))
-        return .result()
-    }
-}
-
-struct TalkToHermesIntent: AppIntent {
-    static var title: LocalizedStringResource = "Talk to Hermes"
-    static var description = IntentDescription("Starts a live 2-way voice conversation with the open Hermes thread on Helios.")
-    static var openAppWhenRun: Bool = false
-
-    @MainActor
-    func perform() async throws -> some IntentResult {
-        try await runCommand(.module("voice-hermes"))
+        try await runCommand(.live)
         return .result()
     }
 }
 
 struct GlassesShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(intent: StartLiveIntent(),
+                    phrases: ["Start Gemini Live with \(.applicationName)", "Talk to \(.applicationName)"],
+                    shortTitle: "Gemini Live", systemImageName: "waveform.circle")
         AppShortcut(intent: WakeGlassesIntent(),
                     phrases: ["Wake glasses with \(.applicationName)", "Wake \(.applicationName)"],
                     shortTitle: "Wake glasses", systemImageName: "eyeglasses")
         AppShortcut(intent: ReadScreenIntent(),
                     phrases: ["Read the screen with \(.applicationName)", "\(.applicationName) read screen"],
                     shortTitle: "Read screen", systemImageName: "text.viewfinder")
-        AppShortcut(intent: TalkToAGYIntent(),
-                    phrases: ["Talk to Antigravity with \(.applicationName)", "\(.applicationName) Antigravity"],
-                    shortTitle: "Talk to AGY", systemImageName: "waveform.circle")
-        AppShortcut(intent: TalkToHermesIntent(),
-                    phrases: ["Talk to Hermes with \(.applicationName)", "\(.applicationName) Hermes"],
-                    shortTitle: "Talk to Hermes", systemImageName: "bubble.left.and.text.bubble.right")
         AppShortcut(intent: ListItIntent(),
                     phrases: ["List it with \(.applicationName)", "\(.applicationName) list it"],
                     shortTitle: "List it", systemImageName: "tag")

@@ -1,6 +1,8 @@
 import Foundation
+import CoreImage
 import CoreMedia
 import UIKit
+import VideoToolbox
 import MWDATCore
 import MWDATCamera
 import BridgeCore
@@ -34,6 +36,10 @@ final class GlassesModel: ObservableObject {
 
     /// Every glasses photo (main actor).
     var onPhoto: ((Data) -> Void)?
+    /// Throttled ~1 fps JPEG frames (~640px, q=0.55) for Gemini Live vision (main actor).
+    var onLiveFrame: ((Data) -> Void)? {
+        didSet { liveFrameEncoder.setEnabled(onLiveFrame != nil) }
+    }
     /// The glasses were put back on (after being taken off).
     var onDonned: (() -> Void)?
     /// The device session ended (glasses off, out of range, toolkit stopped it).
@@ -53,6 +59,7 @@ final class GlassesModel: ObservableObject {
     private var sessionWatchers: [Task<Void, Never>] = []
     private var ticker: Task<Void, Never>?
     private let counter = FrameCounter()
+    private let liveFrameEncoder = LiveFrameEncoder(interval: 1.0, maxDimension: 640, jpegQuality: 0.55)
     /// One selector for the app's life. A selector made at the moment of a tap
     /// hasn't heard about the glasses yet and makes createSession throw
     /// noEligibleDevice, so this one is made at launch and kept.
@@ -358,12 +365,20 @@ final class GlassesModel: ObservableObject {
             counter.reset()
             let counter = self.counter
             let media = self.media
+            let encoder = self.liveFrameEncoder
+            encoder.onJPEG = { [weak self] jpeg in
+                Task { @MainActor in
+                    self?.onLiveFrame?(jpeg)
+                }
+            }
             // Called on the toolkit's own thread. Copy the bytes and return quickly
             // so the toolkit gets its frame buffer back.
             streamTokens.append(st.videoFramePublisher.listen { frame in
-                let packet = HEVCPacket.from(frame.sampleBuffer)
+                let sample = frame.sampleBuffer
+                let packet = HEVCPacket.from(sample)
                 counter.add(bytes: packet?.data.count ?? 0)
                 if let packet { media?.sendVideo(packet) }
+                encoder.consider(sample, isKeyframe: packet?.isKeyframe ?? false)
             })
             streamTokens.append(st.statePublisher.listen { [weak self] state in
                 Task { @MainActor in self?.streamState = String(describing: state) }
@@ -438,6 +453,7 @@ final class GlassesModel: ObservableObject {
         ticker = nil
         fps = 0
         bytesPerSecond = 0
+        liveFrameEncoder.reset()
     }
 
     var statsPayload: [String: JSONValue] {
@@ -499,5 +515,166 @@ final class FrameCounter: @unchecked Sendable {
         let result = (_total, Double(windowFrames) / elapsed, Int(Double(windowBytes) / elapsed))
         windowFrames = 0; windowBytes = 0; windowStart = Date()
         return result
+    }
+}
+
+/// Decodes (when compressed HEVC) and downscales live video frames to ~1 fps JPEG
+/// on a utility queue so Meta's callback thread stays non-blocking.
+final class LiveFrameEncoder: @unchecked Sendable {
+    var onJPEG: ((Data) -> Void)?
+
+    private let interval: TimeInterval
+    private let maxDimension: CGFloat
+    private let jpegQuality: CGFloat
+    private let queue = DispatchQueue(label: "glasses.live.jpeg", qos: .utility)
+    private let lock = NSLock()
+    private var enabled = false
+    private var lastEmit: TimeInterval = 0
+    private var decoding = false
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    // Owned exclusively by `queue`.
+    private var vtSession: VTDecompressionSession?
+    private var currentFormat: CMFormatDescription?
+    private var hasDecodedKeyframe = false
+
+    init(interval: TimeInterval, maxDimension: CGFloat, jpegQuality: CGFloat) {
+        self.interval = interval
+        self.maxDimension = maxDimension
+        self.jpegQuality = jpegQuality
+    }
+
+    func setEnabled(_ value: Bool) {
+        lock.lock()
+        enabled = value
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        lastEmit = 0
+        decoding = false
+        lock.unlock()
+        queue.async { [weak self] in
+            self?.tearDownSession()
+        }
+    }
+
+    func consider(_ sample: CMSampleBuffer, isKeyframe: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        guard enabled, !decoding else { lock.unlock(); return }
+        // Feed keyframes into the decoder even before the 1s mark if we have none yet.
+        let needKeyframe = !hasDecodedKeyframe
+        if !needKeyframe && (now - lastEmit) < interval {
+            lock.unlock()
+            return
+        }
+        if needKeyframe && !isKeyframe && CMSampleBufferGetImageBuffer(sample) == nil {
+            lock.unlock()
+            return
+        }
+        decoding = true
+        let emitNow = (now - lastEmit) >= interval
+        if emitNow { lastEmit = now }
+        lock.unlock()
+
+        var copied: CMSampleBuffer?
+        let copyStatus = CMSampleBufferCreateCopy(allocator: kCFAllocatorDefault, sampleBuffer: sample, sampleBufferOut: &copied)
+        guard copyStatus == noErr, let safeSample = copied else {
+            lock.lock(); decoding = false; lock.unlock()
+            return
+        }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.decoding = false
+                self.lock.unlock()
+            }
+            if let pixel = self.pixelBuffer(from: safeSample, isKeyframe: isKeyframe), emitNow {
+                if let jpeg = self.encodeJPEG(from: pixel) {
+                    self.onJPEG?(jpeg)
+                }
+            }
+        }
+    }
+
+    private func pixelBuffer(from sample: CMSampleBuffer, isKeyframe: Bool) -> CVPixelBuffer? {
+        if let direct = CMSampleBufferGetImageBuffer(sample) {
+            return direct
+        }
+        guard let fmt = CMSampleBufferGetFormatDescription(sample) else { return nil }
+        let sameFormat = currentFormat.map { CMFormatDescriptionEqual(fmt, otherFormatDescription: $0) } ?? false
+        if vtSession == nil || !sameFormat {
+            tearDownSession()
+            var created: VTDecompressionSession?
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA
+            ]
+            let status = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                formatDescription: fmt,
+                decoderSpecification: nil,
+                imageBufferAttributes: attrs as CFDictionary,
+                outputCallback: nil,
+                decompressionSessionOut: &created
+            )
+            guard status == noErr, let session = created else { return nil }
+            vtSession = session
+            currentFormat = fmt
+            hasDecodedKeyframe = false
+        }
+        guard let session = vtSession else { return nil }
+        if !hasDecodedKeyframe && !isKeyframe { return nil }
+
+        var decoded: CVPixelBuffer?
+        var infoFlags: VTDecodeInfoFlags = []
+        let status = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sample,
+            flags: [],
+            infoFlagsOut: &infoFlags
+        ) { _, _, imageBuffer, _, _ in
+            decoded = imageBuffer
+        }
+        guard status == noErr, let buffer = decoded else { return nil }
+        if isKeyframe {
+            lock.lock()
+            hasDecodedKeyframe = true
+            lock.unlock()
+        }
+        return buffer
+    }
+
+    private func encodeJPEG(from pixelBuffer: CVPixelBuffer) -> Data? {
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = image.extent
+        let maxEdge = max(extent.width, extent.height)
+        guard maxEdge > 0 else { return nil }
+        let scaled: CIImage
+        if maxEdge > maxDimension {
+            let scale = maxDimension / maxEdge
+            scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        } else {
+            scaled = image
+        }
+        let options: [CIImageRepresentationOption: Any] = [
+            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: jpegQuality
+        ]
+        return ciContext.jpegRepresentation(of: scaled, colorSpace: colorSpace, options: options)
+    }
+
+    private func tearDownSession() {
+        if let session = vtSession {
+            VTDecompressionSessionInvalidate(session)
+        }
+        vtSession = nil
+        currentFormat = nil
+        lock.lock()
+        hasDecodedKeyframe = false
+        lock.unlock()
     }
 }
