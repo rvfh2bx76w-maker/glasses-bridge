@@ -1,8 +1,8 @@
 """Gemini Live voice for the glasses: the iPhone's /live socket <-> Gemini BidiGenerateContent.
 
-The phone sends microphone audio (and camera stills); this module relays them to Gemini Live and
-sends Gemini's spoken answer back. Gemini can also call three tools, which run here on EVO-X1:
-start_module, read_screen, get_status.
+The phone sends microphone audio (and live camera frames); this module relays them to Gemini Live and
+sends Gemini's spoken answer back. Gemini can also call five tools, which run here on EVO-X1:
+start_module, read_screen, get_status, ask_agy, ask_hermes.
 
 iPhone -> EVO-X1 (wss://HOST/live)
   binary  0x01 + PCM16 16 kHz mono LE         microphone
@@ -19,22 +19,25 @@ Standard library only (wsclient.py dials out; wsproto.py is the server side). Th
 from env GEMINI_API_KEY, else the estate vault (models.json provider "gemini", key_secret). It is
 sent in the x-goog-api-key header and never logged.
 """
-import asyncio, base64, json, os, re
+import asyncio, base64, json, os, re, ssl, urllib.error, urllib.request
 
 import logutil, wsproto, wsclient, router
 
 DEFAULT_URL = ("wss://generativelanguage.googleapis.com/ws/"
                "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+DEFAULT_HELIOS_VOICE_URL = "https://mikes-helios.taild0def2.ts.net:8794/api/glasses-voice/turn"
 DEFAULT_MODEL = "gemini-4-live"
 DEFAULT_VOICE = "Aoede"
 DEFAULT_INSTRUCTION = (
-    "You are the voice assistant in Mike's Meta glasses. You hear him and, when he sends pictures, "
-    "see what he sees. Keep spoken replies short and natural: one or two sentences, no lists, no "
-    "markdown. You can start the glasses modules list-it, list-a-pile, make-a-part and concierge "
-    "with start_module, read the text on a screen he is looking at with read_screen, and tell him "
-    "what the glasses are doing and how his recent jobs went with get_status. Use a tool when he "
-    "asks for one of those things; otherwise just talk. If you are unsure what he wants, ask one "
-    "short question.")
+    "You are the native voice assistant in Mike's Meta glasses. You hear him live and, when his "
+    "glasses camera stream is on, you see live frames of what he is looking at. Keep all spoken "
+    "replies short, natural, and conversational in your own voice: one or two sentences, no lists, "
+    "no markdown. You can start the glasses modules list-it, list-a-pile, make-a-part and concierge "
+    "with start_module, read text on a screen with read_screen, check current glasses state and "
+    "recent jobs with get_status, and talk to or dispatch work to Antigravity (ask_agy) or Hermes "
+    "(ask_hermes) on Mike's Helios workstation over Tailscale. When you relay an answer from "
+    "ask_agy or ask_hermes, summarize it naturally in your own voice. If you are unsure what he "
+    "wants, ask one short question.")
 MODULES = ("list-it", "list-a-pile", "make-a-part", "concierge")
 NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -51,6 +54,25 @@ TOOLS = [{"functionDeclarations": [
                     "spoken to Mike when it is ready."},
     {"name": "get_status",
      "description": "Current phase of the glasses, the active module, and the most recent jobs."},
+    {"name": "ask_agy",
+     "description": "Send a message or task to Antigravity (AGY) on Mike's Helios workstation over "
+                    "Tailscale and return its reply so you can speak it naturally.",
+     "parameters": {"type": "OBJECT",
+                    "properties": {
+                        "prompt": {"type": "STRING", "description": "What to ask or tell Antigravity."},
+                        "new_chat": {"type": "BOOLEAN", "description": "Start a new Antigravity chat thread first."}
+                    },
+                    "required": ["prompt"]}},
+    {"name": "ask_hermes",
+     "description": "Send a message or task to Hermes on Mike's Helios workstation over Tailscale "
+                    "and return its reply so you can speak it naturally.",
+     "parameters": {"type": "OBJECT",
+                    "properties": {
+                        "prompt": {"type": "STRING", "description": "What to ask or tell Hermes."},
+                        "profile": {"type": "STRING", "description": "Optional Hermes profile (defaults to orchestrator)."},
+                        "new_chat": {"type": "BOOLEAN", "description": "Start a new Hermes chat session first."}
+                    },
+                    "required": ["prompt"]}},
 ]}]
 
 
@@ -74,6 +96,83 @@ def provider_config(live):
 
 def ws_url(live):
     return os.environ.get("GB_GEMINI_LIVE_URL") or live.get("ws_url") or DEFAULT_URL
+
+
+def helios_voice_url(live):
+    return os.environ.get("GB_HELIOS_VOICE_URL") or live.get("helios_voice_url") or DEFAULT_HELIOS_VOICE_URL
+
+
+def _helios_post_json(url, payload, timeout=65):
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = (os.environ.get("VOICE_BRIDGE_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Voice-Bridge-Token"] = token
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    ctx = ssl.create_default_context() if url.lower().startswith("https://") else None
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+    return json.loads(raw) if raw.strip() else {}
+
+
+def call_helios_voice(agent, prompt, profile="", new_chat=False, session_key="", timeout=65):
+    """Call Helios agy-voice `/api/glasses-voice/turn` (stdlib only). Returns (result, summary)."""
+    text = str(prompt or "").strip()
+    if not text:
+        return {"error": "prompt is required"}, "empty prompt"
+    live = live_config()
+    turn_url = helios_voice_url(live)
+    label = "Hermes" if agent == "hermes" else "Antigravity"
+    sess_key = session_key or f"gemini-live-{agent}"
+    try:
+        if new_chat:
+            start_url = re.sub(r"/turn/?$", "/start", turn_url)
+            if start_url != turn_url:
+                start_payload = {"agent": agent, "session_key": sess_key, "new_chat": True}
+                if profile:
+                    start_payload["profile"] = profile
+                _helios_post_json(start_url, start_payload, timeout=15)
+        payload = {"session_key": sess_key, "text": text, "agent": agent}
+        if profile:
+            payload["profile"] = profile
+        if new_chat:
+            payload["new_chat"] = True
+        data = _helios_post_json(turn_url, payload, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+            detail = str(body.get("error") or body.get("spoken") or "").strip()
+        except Exception:
+            detail = ""
+        msg = f"Helios {label} error (HTTP {e.code}): {detail}" if detail else f"Helios {label} returned HTTP {e.code}"
+        return {"error": msg[:300]}, f"{label} HTTP {e.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        return {"error": f"Could not reach {label} on Helios: {reason}"[:300]}, f"{label} unreachable"
+    except ValueError:
+        return {"error": f"Invalid JSON response from {label} on Helios."}, f"{label} bad response"
+
+    if not isinstance(data, dict):
+        return {"error": f"Unexpected response from {label} on Helios."}, f"{label} bad response"
+    if data.get("ok") is False:
+        err = str(data.get("error") or data.get("spoken") or f"{label} failed").strip()
+        return {"error": err[:300]}, f"{label} error"
+    reply = str(data.get("reply") or data.get("spoken") or "").strip()
+    out = {
+        "agent": agent,
+        "reply": reply,
+        "spoken": str(data.get("spoken") or reply).strip(),
+    }
+    for k in ("thread_id", "conversation_id", "session_id", "via"):
+        if data.get(k):
+            out[k] = data[k]
+    return out, f"asked {label}"
 
 
 def api_key(live):
@@ -169,6 +268,17 @@ class LiveBridge:
             jobs = [{k: j.get(k) for k in ("id", "module", "title", "status")} for j in b.book.list(5)]
             return {"phase": s.phase, "module": s.module, "waiting": b.book.needs(),
                     "recent_jobs": jobs}, f"phase {s.phase}"
+        if name == "ask_agy":
+            prompt = str(args.get("prompt") or "").strip()
+            new_chat = bool(args.get("new_chat"))
+            return await asyncio.get_running_loop().run_in_executor(
+                None, call_helios_voice, "antigravity", prompt, "", new_chat)
+        if name == "ask_hermes":
+            prompt = str(args.get("prompt") or "").strip()
+            profile = str(args.get("profile") or "").strip()
+            new_chat = bool(args.get("new_chat"))
+            return await asyncio.get_running_loop().run_in_executor(
+                None, call_helios_voice, "hermes", prompt, profile, new_chat)
         return {"error": f"unknown tool '{str(name)[:40]}'"}, "unknown tool"
 
 

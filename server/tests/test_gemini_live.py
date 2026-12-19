@@ -168,7 +168,7 @@ def test_live_end_to_end(stub, tmp_path):
             assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
             assert "Mike" in setup["systemInstruction"]["parts"][0]["text"]
             names = {f["name"] for f in setup["tools"][0]["functionDeclarations"]}
-            assert names == {"start_module", "read_screen", "get_status"}
+            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_hermes"}
             ready = await phone.get("ready")
             assert ready["model"] == "gemini-4-live" and ready["voice"] == "Aoede"
             assert mock.headers.get("x-goog-api-key") == KEY
@@ -548,3 +548,118 @@ def test_wsclient_roundtrip_with_async_context_manager():
             await ws.send_text("late")
         server.close()
     asyncio.run(asyncio.wait_for(go(), 20))
+
+
+def test_ask_agy_and_ask_hermes_tools(stub, tmp_path):
+    """Gemini calls ask_agy and ask_hermes -> POSTs to Helios /api/glasses-voice/turn (and /start if new_chat)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    calls = []
+    status_override: dict = {"code": 200, "body": None}
+
+    class MockHelios(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+            calls.append({"path": self.path, "body": body, "auth": self.headers.get("Authorization")})
+            code = int(status_override["code"])
+            if code != 200:
+                raw = json.dumps(status_override["body"] or {"ok": False, "error": "boom"}).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/api/glasses-voice/start":
+                resp = {"ok": True, "agent": body.get("agent"), "thread_id": "t-new"}
+            else:
+                agent = body.get("agent", "antigravity")
+                resp = {
+                    "ok": True,
+                    "agent": agent,
+                    "reply": f"{agent} heard: {body.get('text')}",
+                    "spoken": f"{agent} heard: {body.get('text')}",
+                    "thread_id": "t-123",
+                    "via": "mock",
+                }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    httpd = HTTPServer(("127.0.0.1", 0), MockHelios)
+    port = httpd.server_address[1]
+    thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thr.start()
+
+    async def go():
+        mock = await MockGemini().start()
+        svc = Service(stub, folder=tmp_path)
+        svc.env["GB_GEMINI_LIVE_URL"] = mock.url
+        svc.env["GEMINI_API_KEY"] = KEY
+        svc.env["GB_HELIOS_VOICE_URL"] = f"http://127.0.0.1:{port}/api/glasses-voice/turn"
+        svc.env["VOICE_BRIDGE_TOKEN"] = "tok-xyz"
+        svc.start()
+        try:
+            phone, _ = await open_ready(svc, mock)
+            await mock.expect("setup")
+
+            # ask_agy with new_chat=True calls /start then /turn
+            await mock.send({"toolCall": {"functionCalls": [
+                {"id": "a1", "name": "ask_agy", "args": {"prompt": "status check", "new_chat": True}}]}})
+            resp = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]
+            assert resp["id"] == "a1" and resp["name"] == "ask_agy"
+            assert resp["response"]["result"]["reply"] == "antigravity heard: status check"
+            assert resp["response"]["result"]["thread_id"] == "t-123"
+            assert [c["path"] for c in calls] == ["/api/glasses-voice/start", "/api/glasses-voice/turn"]
+            assert calls[0]["body"]["new_chat"] is True and calls[0]["body"]["agent"] == "antigravity"
+            assert calls[1]["auth"] == "Bearer tok-xyz"
+
+            # ask_hermes with custom profile
+            calls.clear()
+            await mock.send({"toolCall": {"functionCalls": [
+                {"id": "h1", "name": "ask_hermes", "args": {"prompt": "check queue", "profile": "ops"}}]}})
+            resp = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]
+            assert resp["id"] == "h1" and resp["name"] == "ask_hermes"
+            assert resp["response"]["result"]["reply"] == "hermes heard: check queue"
+            assert len(calls) == 1 and calls[0]["path"] == "/api/glasses-voice/turn"
+            assert calls[0]["body"]["agent"] == "hermes" and calls[0]["body"]["profile"] == "ops"
+
+            # empty prompt returns error without hitting Helios
+            calls.clear()
+            await mock.send({"toolCall": {"functionCalls": [
+                {"id": "e1", "name": "ask_agy", "args": {"prompt": "  "}}]}})
+            resp = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]
+            assert "error" in resp["response"]["result"] and calls == []
+
+            # HTTP error from Helios returns clean error result
+            status_override["code"] = 502
+            status_override["body"] = {"ok": False, "error": "agent offline"}
+            await mock.send({"toolCall": {"functionCalls": [
+                {"id": "f1", "name": "ask_hermes", "args": {"prompt": "hi"}}]}})
+            resp = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]
+            assert "502" in resp["response"]["result"]["error"]
+            assert "agent offline" in resp["response"]["result"]["error"]
+
+            await phone.close()
+        finally:
+            svc.stop()
+            await mock.stop()
+            httpd.shutdown()
+
+    run(go())
+
+
+def test_ask_agy_unreachable(monkeypatch):
+    import gemini_live
+    monkeypatch.setenv("GB_HELIOS_VOICE_URL", "http://127.0.0.1:1/api/glasses-voice/turn")
+    res, summary = gemini_live.call_helios_voice("antigravity", "hello", timeout=2)
+    assert "error" in res and "Antigravity" in res["error"]
+    assert summary == "Antigravity unreachable"

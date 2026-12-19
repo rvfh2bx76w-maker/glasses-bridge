@@ -47,6 +47,9 @@ final class GeminiLiveController: NSObject, ObservableObject {
     @Published private(set) var lastToolStatus: String?
     @Published private(set) var activeVoice: String = GeminiLiveController.defaultVoice
     @Published private(set) var isSpeaking = false
+    /// When ON, live ~1 fps frames from the Meta glasses camera stream straight into Gemini Live.
+    @Published var visionEnabled = true
+    @Published private(set) var lastVisionFrameAt: Date?
 
     /// Called synchronously before acquiring AVAudioSession so VoiceController can yield.
     var onBeforeStart: (() -> Void)?
@@ -179,6 +182,7 @@ final class GeminiLiveController: NSObject, ObservableObject {
 
     func sendJPEG(_ jpeg: Data) {
         guard !jpeg.isEmpty, let task = socketTask, state == .live else { return }
+        lastVisionFrameAt = Date()
         var frame = Data(capacity: 1 + jpeg.count)
         frame.append(Self.prefixJPEG)
         frame.append(jpeg)

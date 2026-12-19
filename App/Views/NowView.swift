@@ -1,8 +1,10 @@
 import SwiftUI
 import BridgeCore
 
-/// The dashboard: is everything up, what is happening right now, and the
-/// big buttons. The glasses drive the work; this screen shows it.
+/// Clean, dark, voice-first Gemini Live screen for Meta glasses.
+/// One glowing orb to talk naturally with native Gemini Live (`Aoede`),
+/// a live glasses camera Vision toggle, compact transcript/tool pill,
+/// and a collapsible Quick actions drawer for secondary tools.
 struct NowView: View {
     @EnvironmentObject private var app: AppModel
     @EnvironmentObject private var glasses: GlassesModel
@@ -12,48 +14,73 @@ struct NowView: View {
     @EnvironmentObject private var jobs: JobsModel
     @EnvironmentObject private var setup: SetupModel
     @AppStorage("selectedTab") private var tab = "now"
+    @AppStorage(GeminiLiveController.voiceKey) private var selectedVoice = GeminiLiveController.defaultVoice
     @State private var lastFailure: String?
     @State private var showListIt = false
+    @State private var showQuickActions = false
+    @State private var orbPulse = false
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    statusRow
-                    if !setup.ready {
-                        setupBanner.transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                    if let failure = lastFailure {
-                        failureBanner(failure).transition(.opacity)
-                    }
-                    if let job = jobs.current {
-                        NavigationLink(value: job.id) {
-                            JobCard(job: job, conductor: jobs.conductor)
+            ZStack {
+                backgroundGradient
+                    .ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 24) {
+                        topStatusBar
+
+                        if !setup.ready {
+                            setupBanner
                         }
-                        .buttonStyle(.plain)
-                        .transition(.asymmetric(insertion: .scale(scale: 0.96).combined(with: .opacity),
-                                                removal: .opacity))
-                        .id(job.id)
-                    } else {
-                        IdleCard().transition(.opacity)
+                        if let failure = lastFailure {
+                            failureBanner(failure)
+                        }
+
+                        Spacer(minLength: 18)
+
+                        liveOrbSection
+
+                        transcriptPill
+
+                        if case .error(let message) = live.state {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                Text(message)
+                                    .font(.footnote)
+                                    .foregroundStyle(.white.opacity(0.9))
+                                Spacer()
+                                Button("Dismiss") { live.dismissError() }
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(12)
+                            .background(Color.red.opacity(0.2), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+
+                        if needsAnswer {
+                            AnswerCard(conductor: jobs.conductor)
+                        } else if let job = jobs.current, !job.status.isFinished {
+                            NavigationLink(value: job.id) {
+                                JobCard(job: job, conductor: jobs.conductor)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        quickActionsDrawer
                     }
-                    if needsAnswer {
-                        AnswerCard(conductor: jobs.conductor)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                    GeminiLiveCard()
-                    controls
-                    ActivityList(items: jobs.activity.recent(12).reversed())
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
+                    .animation(Look.spring, value: live.state)
+                    .animation(Look.spring, value: live.visionEnabled)
+                    .animation(Look.spring, value: showQuickActions)
+                    .animation(Look.spring, value: needsAnswer)
                 }
-                .padding()
-                .animation(Look.spring, value: jobs.current?.id)
-                .animation(Look.spring, value: jobs.current?.status)
-                .animation(Look.spring, value: setup.ready)
-                .animation(Look.spring, value: needsAnswer)
-                .animation(Look.spring, value: lastFailure)
-                .animation(Look.spring, value: live.state)
             }
-            .navigationTitle("Glasses Bridge")
+            .toolbar(.hidden, for: .navigationBar)
+            .preferredColorScheme(.dark)
             .navigationDestination(for: String.self) { JobDetailView(jobID: $0) }
             .sheet(isPresented: $showListIt) {
                 SafariView(url: connection.endpoints.listIt).ignoresSafeArea()
@@ -63,71 +90,350 @@ struct NowView: View {
                 await app.refreshJobs()
             }
             .sensoryFeedback(.impact(weight: .medium), trigger: app.commandCount)
-            .sensoryFeedback(trigger: jobs.current?.status) { _, new in
-                switch new {
-                case .done?: return .success
-                case .failed?: return .error
-                case .waiting?: return .warning
-                default: return nil
+            .sensoryFeedback(.impact(weight: .light), trigger: live.state)
+            .onAppear { orbPulse = true }
+        }
+    }
+
+    // MARK: Background
+
+    private var backgroundGradient: some View {
+        ZStack {
+            Color(red: 0.04, green: 0.05, blue: 0.09)
+            RadialGradient(
+                colors: [orbPrimaryColor.opacity(live.state == .live ? 0.30 : 0.14), .clear],
+                center: .center,
+                startRadius: 20,
+                endRadius: 340
+            )
+            .offset(y: -40)
+            .animation(.easeInOut(duration: 0.6), value: live.state)
+            .animation(.easeInOut(duration: 0.35), value: live.isSpeaking)
+        }
+    }
+
+    private var orbPrimaryColor: Color {
+        switch live.state {
+        case .live:
+            return live.isSpeaking ? Color(red: 0.25, green: 0.80, blue: 0.96) : Color(red: 0.56, green: 0.38, blue: 0.98)
+        case .connecting:
+            return .orange
+        case .error:
+            return .red
+        case .off:
+            return Color(red: 0.38, green: 0.44, blue: 0.88)
+        }
+    }
+
+    private var orbSecondaryColor: Color {
+        switch live.state {
+        case .live:
+            return live.isSpeaking ? Color(red: 0.38, green: 0.48, blue: 1.0) : Color(red: 0.22, green: 0.68, blue: 0.96)
+        case .connecting:
+            return .yellow
+        case .error:
+            return .orange
+        case .off:
+            return Color(red: 0.22, green: 0.30, blue: 0.62)
+        }
+    }
+
+    // MARK: Top Status Bar
+
+    private var topStatusBar: some View {
+        HStack(spacing: 8) {
+            Button { withAnimation { tab = "setup" } } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(glasses.glassesReady ? Color.green : (glasses.deviceCount > 0 ? Color.orange : Color.red))
+                        .frame(width: 7, height: 7)
+                    Image(systemName: "eyeglasses")
+                        .font(.caption.weight(.semibold))
+                    Text(glassesLabel)
+                        .font(.caption.weight(.medium))
                 }
+                .foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(.white.opacity(0.08), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button { withAnimation { tab = "setup" } } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(connection.control.isConnected ? Color.green : (connection.control == .connecting ? Color.orange : Color.red))
+                        .frame(width: 7, height: 7)
+                    Text("EVO-X1")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(.white.opacity(0.08), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            visionToggleBadge
+        }
+    }
+
+    private var visionToggleBadge: some View {
+        let active = live.visionEnabled && glasses.streamRunning
+        return Button {
+            app.toggleLiveVision()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: live.visionEnabled ? "video.fill" : "video.slash.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(active ? .cyan : (live.visionEnabled ? .white : .white.opacity(0.45)))
+                Text(live.visionEnabled ? (glasses.streamRunning ? "Vision ON" : "Vision") : "Vision OFF")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(active ? .cyan : (live.visionEnabled ? .white.opacity(0.9) : .white.opacity(0.55)))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                active ? Color.cyan.opacity(0.18) : Color.white.opacity(0.08),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(active ? Color.cyan.opacity(0.45) : Color.white.opacity(0.12), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(live.visionEnabled ? "Turn live glasses vision off" : "Turn live glasses vision on")
+    }
+
+    private var glassesLabel: String {
+        guard glasses.glassesReady else { return "No glasses" }
+        if let b = glasses.battery { return "\(b)%" }
+        return "Ready"
+    }
+
+    // MARK: Centered Glowing Live Orb
+
+    private var liveOrbSection: some View {
+        VStack(spacing: 22) {
+            Button {
+                app.toggleGeminiLive()
+            } label: {
+                ZStack {
+                    if live.state == .live {
+                        Circle()
+                            .stroke(orbPrimaryColor.opacity(0.28), lineWidth: 2)
+                            .frame(width: 228, height: 228)
+                            .scaleEffect(orbPulse ? (live.isSpeaking ? 1.12 : 1.05) : 0.94)
+                            .opacity(orbPulse ? 0.25 : 0.7)
+                            .animation(.easeInOut(duration: live.isSpeaking ? 0.9 : 1.8).repeatForever(autoreverses: true),
+                                       value: orbPulse)
+
+                        Circle()
+                            .stroke(orbSecondaryColor.opacity(0.22), lineWidth: 1.5)
+                            .frame(width: 202, height: 202)
+                            .scaleEffect(orbPulse ? 1.06 : 0.96)
+                            .animation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true),
+                                       value: orbPulse)
+                    }
+
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [orbPrimaryColor.opacity(0.95), orbSecondaryColor.opacity(0.65), Color.black.opacity(0.4)],
+                                center: .topLeading,
+                                startRadius: 12,
+                                endRadius: 150
+                            )
+                        )
+                        .frame(width: 176, height: 176)
+                        .shadow(color: orbPrimaryColor.opacity(live.state == .live ? 0.65 : 0.28), radius: live.state == .live ? 36 : 18)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(.white.opacity(0.28), lineWidth: 1)
+                        )
+                        .scaleEffect(live.state == .live && live.isSpeaking ? 1.04 : 1.0)
+                        .animation(.easeInOut(duration: 0.35), value: live.isSpeaking)
+
+                    Image(systemName: orbSymbol)
+                        .font(.system(size: 50, weight: .medium))
+                        .foregroundStyle(.white)
+                        .symbolEffect(.variableColor.iterative, isActive: live.state == .connecting)
+                        .symbolEffect(.pulse, options: .repeating, isActive: live.state == .live && live.isSpeaking)
+                }
+                .frame(width: 244, height: 244)
+            }
+            .buttonStyle(PressableStyle())
+            .accessibilityLabel(live.state.isActive ? "Stop Gemini Live" : "Start Gemini Live")
+
+            VStack(spacing: 6) {
+                Text(orbTitle)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text(orbSubtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.65))
             }
         }
     }
+
+    private var orbSymbol: String {
+        switch live.state {
+        case .off: return "mic.fill"
+        case .connecting: return "antenna.radiowaves.left.and.right"
+        case .live: return live.isSpeaking ? "waveform" : "mic.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var orbTitle: String {
+        switch live.state {
+        case .off: return "Tap to talk"
+        case .connecting: return "Connecting…"
+        case .live: return live.isSpeaking ? "Speaking" : "Listening"
+        case .error: return "Connection issue"
+        }
+    }
+
+    private var orbSubtitle: String {
+        switch live.state {
+        case .off:
+            return "Gemini Live · \(selectedVoice)"
+        case .connecting:
+            return "Starting native voice over Tailscale…"
+        case .live:
+            let visionPart = (live.visionEnabled && glasses.streamRunning) ? " · Vision live" : ""
+            return "\(live.activeVoice)\(visionPart) · Tap to stop"
+        case .error:
+            return "Tap orb to retry"
+        }
+    }
+
+    // MARK: Compact Live Transcript / Status Pill
+
+    private var transcriptPill: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !live.userTranscript.isEmpty {
+                Text(live.userTranscript)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.70))
+                    .lineLimit(2)
+            }
+            if !live.modelTranscript.isEmpty {
+                Text(live.modelTranscript)
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+            }
+            if live.userTranscript.isEmpty && live.modelTranscript.isEmpty {
+                Text(live.state == .live
+                     ? "Say anything — ask about what you see, Antigravity, or Hermes."
+                     : "Native voice + live Meta glasses vision + AGY & Hermes tools.")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.55))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+            }
+            if let tool = live.lastToolStatus, !tool.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.caption2)
+                    Text(tool)
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.cyan.opacity(0.9))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.cyan.opacity(0.12), in: Capsule())
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(.white.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    // MARK: Collapsible Quick Actions
+
+    private var quickActionsDrawer: some View {
+        DisclosureGroup(isExpanded: $showQuickActions) {
+            VStack(spacing: 10) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    quickButton("List it", symbol: "tag.fill", tint: .teal) { run(.module("list-it")) }
+                    quickButton("Make a part", symbol: "cube.fill", tint: .orange) { run(.module("make-a-part")) }
+                    quickButton("List w/ phone", symbol: "camera.fill", tint: .blue) { showListIt = true }
+                    quickButton("Read screen", symbol: "text.viewfinder", tint: .indigo) { run(.readScreen) }
+                    quickButton("Jobs", symbol: "list.bullet.rectangle", tint: .purple) { withAnimation { tab = "jobs" } }
+                    quickButton("Settings", symbol: "gearshape.fill", tint: .gray) { withAnimation { tab = "settings" } }
+                }
+                if live.state.isActive || jobs.current?.status.isFinished == false {
+                    Button { run(.stop) } label: {
+                        Label("Stop active session", systemImage: "stop.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                }
+            }
+            .padding(.top, 12)
+        } label: {
+            Text("Quick actions")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.78))
+        }
+        .tint(.white.opacity(0.65))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(.white.opacity(0.09), lineWidth: 1)
+        )
+    }
+
+    private func quickButton(_ title: String, symbol: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    // MARK: Banners
 
     private var needsAnswer: Bool {
         let c = jobs.conductor
         return (c.phase == "readback" || c.phase == "confirm_go") && (c.question != nil || !c.options.isEmpty)
     }
 
-    // MARK: Status
-
-    private var statusRow: some View {
-        HStack(spacing: 10) {
-            StatusPill(title: "Glasses", value: glassesWords, symbol: "eyeglasses",
-                       tone: glasses.glassesReady ? .green : (glasses.deviceCount > 0 ? .orange : .red))
-            StatusPill(title: "EVO-X1", value: serverWords, symbol: "server.rack",
-                       tone: connection.control.isConnected ? .green : (connection.control == .connecting ? .orange : .red),
-                       pulsing: connection.control == .connecting)
-            StatusPill(title: "Hands-free", value: handsFreeWords, symbol: voice.ears == .none ? "ear.trianglebadge.exclamationmark" : "ear",
-                       tone: voice.buttonsActive ? .green : (voice.handsFreeEnabled ? .orange : .gray),
-                       pulsing: voice.listenMode != "off")
-        }
-        .onTapGesture { withAnimation { tab = "setup" } }
-        .accessibilityHint("Opens Setup")
-    }
-
-    private var glassesWords: String {
-        guard glasses.glassesReady else { return glasses.deviceCount > 0 ? "Not connected" : "Not found" }
-        var s = "Connected"
-        if let b = glasses.battery { s += " · \(b)%" }
-        if glasses.worn == false { s += " · off face" }
-        return s
-    }
-
-    private var serverWords: String {
-        if !connection.networkUp { return "No network" }
-        return connection.control.words
-    }
-
-    private var handsFreeWords: String {
-        if !voice.handsFreeEnabled { return "Off" }
-        if voice.listenMode != "off" { return "Listening" }
-        return voice.buttonsActive ? "Double tap ready" : voice.buttons.capitalized
-    }
-
     private var setupBanner: some View {
         Button { withAnimation { tab = "setup" } } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "exclamationmark.circle.fill").font(.title2).foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Setup needs you").font(.headline)
-                    Text(setup.summary).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
-                }
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                Text(setup.summary).font(.footnote).foregroundStyle(.white.opacity(0.88)).lineLimit(2)
                 Spacer()
-                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.white.opacity(0.5))
             }
-            .padding(14)
-            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: Look.corner, style: .continuous))
+            .padding(12)
+            .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(PressableStyle())
     }
@@ -135,57 +441,15 @@ struct NowView: View {
     private func failureBanner(_ text: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-            Text(text).font(.subheadline)
+            Text(text).font(.footnote).foregroundStyle(.white.opacity(0.92))
             Spacer()
             Button { withAnimation { lastFailure = nil } } label: {
-                Image(systemName: "xmark").font(.caption.weight(.bold))
+                Image(systemName: "xmark").font(.caption.weight(.bold)).foregroundStyle(.white.opacity(0.75))
             }
             .accessibilityLabel("Dismiss")
         }
         .padding(12)
-        .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    // MARK: Buttons
-
-    private var controls: some View {
-        VStack(spacing: 12) {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                BigButton(title: "Wake", symbol: "waveform", tint: .blue) { run(.wake) }
-                BigButton(title: "Read screen", symbol: "text.viewfinder", tint: .indigo, busy: app.readScreenBusy) { run(.readScreen) }
-                BigButton(title: "List it", symbol: "tag.fill", tint: .teal) { run(.module("list-it")) }
-                BigButton(title: "Stop", symbol: "stop.fill", tint: .red) { run(.stop) }
-            }
-            Button { showListIt = true } label: {
-                Label("List with phone", systemImage: "camera.fill")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 50)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.teal)
-            .buttonBorderShape(.roundedRectangle(radius: 14))
-            .accessibilityHint("Opens list-it to take photos with this phone, talk with the keyboard's microphone, or list a pile of items")
-            let extra = extraModules
-            if !extra.isEmpty {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
-                    ForEach(extra, id: \.id) { m in
-                        Button { run(.module(m.id)) } label: {
-                            Label(m.title, systemImage: moduleSymbol(m.id))
-                                .font(.headline)
-                                .frame(maxWidth: .infinity, minHeight: 50)
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.roundedRectangle(radius: 14))
-                    }
-                }
-            }
-        }
-    }
-
-    /// Modules the server offers beyond List it (Make a part, and anything new).
-    private var extraModules: [ServerWelcome.Module] {
-        let offered = connection.welcome?.modules ?? [ServerWelcome.Module(id: "make-a-part", title: "Make a part")]
-        return offered.filter { $0.id != "list-it" && $0.id != "read-screen" }
+        .background(Color.red.opacity(0.18), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func run(_ c: AppCommand) {
@@ -195,117 +459,6 @@ struct NowView: View {
                 withAnimation { lastFailure = failure }
             }
         }
-    }
-}
-
-// MARK: Gemini Live card
-
-struct GeminiLiveCard: View {
-    @EnvironmentObject private var app: AppModel
-    @EnvironmentObject private var live: GeminiLiveController
-    @AppStorage(GeminiLiveController.voiceKey) private var selectedVoice = GeminiLiveController.defaultVoice
-
-    var body: some View {
-        Card {
-            HStack(spacing: 12) {
-                Image(systemName: symbolName)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(accentColor)
-                    .frame(width: 36, height: 36)
-                    .background(accentColor.opacity(0.14), in: Circle())
-                    .symbolEffect(.pulse, options: .repeating, isActive: live.state == .live)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Gemini Live").font(.headline)
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(subtitleColor)
-                }
-
-                Spacer()
-
-                Button {
-                    app.toggleGeminiLive()
-                } label: {
-                    Label(live.state.isActive ? "Stop" : "Start",
-                          systemImage: live.state.isActive ? "stop.fill" : "mic.fill")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(live.state.isActive ? .red : .purple)
-                .buttonBorderShape(.capsule)
-            }
-
-            if case .error(let message) = live.state {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(message)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                    Spacer()
-                    Button("Dismiss") { live.dismissError() }
-                        .font(.footnote.weight(.semibold))
-                }
-            }
-
-            if live.state.isActive || !live.userTranscript.isEmpty || !live.modelTranscript.isEmpty {
-                Divider()
-                if !live.userTranscript.isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("You").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        Text(live.userTranscript).font(.subheadline).textSelection(.enabled)
-                    }
-                }
-                if !live.modelTranscript.isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Gemini (\(live.activeVoice))").font(.caption.weight(.semibold)).foregroundStyle(.purple)
-                        Text(live.modelTranscript).font(.subheadline).textSelection(.enabled)
-                    }
-                }
-                if live.state == .live && live.userTranscript.isEmpty && live.modelTranscript.isEmpty {
-                    Text("Listening… speak naturally through your glasses or iPhone.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let tool = live.lastToolStatus, !tool.isEmpty {
-                    Label(tool, systemImage: "wrench.and.screwdriver")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private var symbolName: String {
-        switch live.state {
-        case .live: return "waveform.circle.fill"
-        case .connecting: return "antenna.radiowaves.left.and.right"
-        case .error: return "exclamationmark.triangle.fill"
-        case .off: return "sparkles"
-        }
-    }
-
-    private var accentColor: Color {
-        switch live.state {
-        case .live: return .purple
-        case .connecting: return .orange
-        case .error: return .red
-        case .off: return .secondary
-        }
-    }
-
-    private var subtitle: String {
-        switch live.state {
-        case .off: return "Full-duplex voice · \(selectedVoice)"
-        case .connecting: return "Connecting to EVO-X1…"
-        case .live: return live.isSpeaking ? "Speaking · \(live.activeVoice)" : "Listening · \(live.activeVoice)"
-        case .error: return "Unable to connect"
-        }
-    }
-
-    private var subtitleColor: Color {
-        if case .error = live.state { return .red }
-        if live.state == .live { return .purple }
-        return .secondary
     }
 }
 
@@ -389,30 +542,6 @@ struct JobCard: View {
         let n = conductor.photos
         if conductor.maxPhotos > 0 { return "\(n) of up to \(conductor.maxPhotos) photos" }
         return n == 1 ? "1 photo" : "\(n) photos"
-    }
-}
-
-struct IdleCard: View {
-    @EnvironmentObject private var voice: VoiceController
-
-    var body: some View {
-        Card {
-            HStack(spacing: 14) {
-                Image(systemName: "eyeglasses")
-                    .font(.largeTitle)
-                    .foregroundStyle(.tint)
-                    .symbolEffect(.pulse, options: .repeating, isActive: voice.listenMode != "off")
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Nothing running").font(.headline)
-                    Text(hint).font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private var hint: String {
-        if voice.buttonsActive { return "Double tap the glasses, or tap Wake below." }
-        return "Tap Wake below, or use Siri: “Wake glasses with Glasses Bridge.”"
     }
 }
 
