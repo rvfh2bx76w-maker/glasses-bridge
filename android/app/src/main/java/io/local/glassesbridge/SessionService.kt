@@ -184,7 +184,7 @@ class SessionService : LifecycleService() {
         changed()
     }
 
-    fun takePhoto(tries: Int = 8) {
+    fun takePhoto(tries: Int = 40) {
         if (mode == null || busy) return
         busy = true
         val g = glasses
