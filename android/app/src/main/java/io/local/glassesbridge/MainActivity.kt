@@ -100,13 +100,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun share() {
-        val log = service?.log
-        if (log == null || log.isEmpty) {
+        // The running capture, or else the newest one saved (the app may have been restarted).
+        val dir = service?.log?.takeIf { !it.isEmpty }?.dir
+            ?: File(filesDir, "sessions").listFiles()?.filter { File(it, "transcript.txt").exists() }?.maxByOrNull { it.name }
+        if (dir == null) {
             toast("Nothing captured yet")
             return
         }
-        val text = log.shareText(task.text.toString())
-        val uris = ArrayList((log.photos + File(log.dir, "transcript.txt")).map {
+        val transcript = File(dir, "transcript.txt")
+        val photos = dir.listFiles { f -> f.extension == "jpg" }.orEmpty().sortedBy { it.name }
+        val text = "${task.text}\n\n${transcript.readText()}"
+        val uris = ArrayList((photos + transcript).map {
             FileProvider.getUriForFile(this, "$packageName.files", it)
         })
         // Some AI apps drop the text when files are attached, so it's on the clipboard too.

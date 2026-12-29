@@ -72,8 +72,6 @@ class CaptureLog(val dir: File, private val startMs: Long) {
         }
     }
 
-    fun shareText(task: String): String = "$task\n\n${transcript()}"
-
     private fun save() {
         File(dir, "transcript.txt").writeText(transcript())
         val arr = JSONArray()

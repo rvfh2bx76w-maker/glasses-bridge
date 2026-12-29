@@ -101,7 +101,7 @@ class SessionService : LifecycleService() {
         ServiceCompat.startForeground(this, 1, notification(), types)
         wake = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "glassesbridge:session")
-            .apply { acquire(60 * 60 * 1000L) }
+            .apply { acquire() } // released in end(); the notification has a Stop button
 
         usingGlasses = wantGlasses && registered()
         if (wantGlasses && !usingGlasses) note("Glasses aren't connected to Meta AI yet, so I'm using the phone.")
@@ -138,10 +138,13 @@ class SessionService : LifecycleService() {
             ears.listen(on)
             return
         }
-        if (!on || glassesEars) {
+        if (!on) {
             ears.listen(false)
+            g.stopSpeech()
+            glassesEars = false
             return
         }
+        if (glassesEars) return
         lifecycleScope.launch {
             glassesEars = g.startSpeech()
             if (!glassesEars && mode != null) {
@@ -233,7 +236,8 @@ class SessionService : LifecycleService() {
     /** A button on screen: same names the server takes as `cmd`. */
     fun command(name: String) {
         if (mode == Mode.BRIDGE) {
-            if (name == "photo") takePhoto() else link?.send("cmd", JSONObject().put("name", name))
+            // "next item" only means something while collecting; the bridge does one job at a time.
+            if (name == "photo") takePhoto() else if (name != "next") link?.send("cmd", JSONObject().put("name", name))
             return
         }
         when (name) {

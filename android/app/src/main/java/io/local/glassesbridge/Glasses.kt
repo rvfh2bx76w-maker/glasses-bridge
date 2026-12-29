@@ -6,6 +6,8 @@ import android.graphics.Matrix
 import androidx.exifinterface.media.ExifInterface
 import com.meta.wearable.dat.camera.Camera
 import com.meta.wearable.dat.camera.addCamera
+import com.meta.wearable.dat.camera.removeCamera
+import com.meta.wearable.dat.camera.types.StreamError
 import com.meta.wearable.dat.camera.types.PhotoData
 import com.meta.wearable.dat.camera.types.StreamConfiguration
 import com.meta.wearable.dat.camera.types.StreamState
@@ -18,6 +20,7 @@ import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.speech.Speech
 import com.meta.wearable.dat.speech.addSpeech
+import com.meta.wearable.dat.speech.removeSpeech
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +43,7 @@ class Glasses(
     private var camera: Camera? = null
     private var speech: Speech? = null
     private var speechJob: Job? = null
+    private var cameraJob: Job? = null
     // Speech and the camera both ask for the session; only one may create it.
     private val connecting = Mutex()
 
@@ -88,10 +92,25 @@ class Glasses(
         }
         if (!started) {
             speechJob?.cancel()
+            s.removeSpeech() // or the next try fails with "already added"
             return false
         }
         speech = sp
         return true
+    }
+
+    /** Turns the glasses microphone off. */
+    fun stopSpeech() {
+        speechJob?.cancel()
+        if (speech != null) session?.removeSpeech()
+        speech = null
+    }
+
+    private fun dropCamera() {
+        cameraJob?.cancel()
+        camera?.stop()
+        if (camera != null) session?.removeCamera()
+        camera = null
     }
 
     /** A JPEG from the glasses camera, or null (with the reason sent to onNote). */
@@ -104,12 +123,20 @@ class Glasses(
                 onFailure = { error, _ -> onNote("Glasses camera: ${error.description}") },
             )
             val c = added ?: return null
-            c.stream.start().onFailure { error, _ -> onNote("Glasses camera: ${error.description}") }
             camera = c
+            cameraJob = scope.launch {
+                // The glasses ended the stream (taken off, another app, a fault): build a new one next time.
+                c.stream.errorStream.collect { error ->
+                    onNote("Glasses camera: ${error.description}")
+                    if (error == StreamError.CRITICAL_STREAM_ERROR) dropCamera()
+                }
+            }
+            c.stream.start().onFailure { error, _ -> onNote("Glasses camera: ${error.description}") }
             c
         }
         if (withTimeoutOrNull(10_000) { cam.stream.state.first { it == StreamState.STREAMING } } == null) {
             onNote("The glasses camera didn't start.")
+            dropCamera()
             return null
         }
         var data: PhotoData? = null
@@ -124,6 +151,7 @@ class Glasses(
     fun stop() {
         speechJob?.cancel()
         speech = null
+        cameraJob?.cancel()
         camera?.stop()
         camera = null
         session?.stop()

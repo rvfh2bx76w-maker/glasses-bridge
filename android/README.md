@@ -11,6 +11,9 @@ Glasses are optional. Without them it uses the phone's camera and mic.
 Set it as the phone's digital assistant (Settings > Apps > Default apps) and the
 assistant button starts a capture.
 
+Concierge can send email or cancel things after it reads the plan back and hears "yes",
+same as on the iPhone. The bridge does not check whose voice said it.
+
 ## Install
 Actions > Android build > newest run > `glasses-bridge-apk`. Unzip on the phone
 and open the APK (allow installs from the browser or Files app). It does not expire.
