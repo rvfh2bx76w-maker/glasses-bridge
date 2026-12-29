@@ -143,7 +143,7 @@ class MainActivity : ComponentActivity() {
         })
         status = TextView(this).apply { textSize = 20f; text = "Stopped" }
         column.addView(status)
-        preview = PreviewView(this)
+        preview = PreviewView(this).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
         column.addView(preview, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, pad * 16))
         row("Collect for an AI" to { start(SessionService.Mode.COLLECT) },
             "Run my apps" to { start(SessionService.Mode.BRIDGE) })

@@ -83,6 +83,8 @@ class PhoneEars(private val context: Context, private val onSpeech: (String, Boo
     private var wanted = false
     private var paused = false
     private var running = false
+    // Set when the on-device recognizer has no language pack; then the phone's default one is used.
+    private var onDeviceFailed = false
 
     val available get() = SpeechRecognizer.isRecognitionAvailable(context)
 
@@ -122,7 +124,7 @@ class PhoneEars(private val context: Context, private val onSpeech: (String, Boo
 
     private fun start() {
         val r = recognizer ?: (
-            if (SpeechRecognizer.isOnDeviceRecognitionAvailable(context))
+            if (!onDeviceFailed && SpeechRecognizer.isOnDeviceRecognitionAvailable(context))
                 SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
             else SpeechRecognizer.createSpeechRecognizer(context)
             ).also { it.setRecognitionListener(listener); recognizer = it }
@@ -155,6 +157,15 @@ class PhoneEars(private val context: Context, private val onSpeech: (String, Boo
         }
 
         override fun onError(error: Int) {
+            val noLanguage = error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+            if (noLanguage && !onDeviceFailed) {
+                onDeviceFailed = true
+                recognizer?.destroy()
+                recognizer = null
+                again(150)
+                return
+            }
             // Silence and "no match" are normal between sentences; back off on real errors.
             val quiet = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
             if (running) again(if (quiet) 150 else 1500)

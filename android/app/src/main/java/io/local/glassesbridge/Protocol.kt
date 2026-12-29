@@ -15,9 +15,11 @@ object Protocol {
 
     /** Accepts "evo-x1.example.ts.net", with or without scheme, port or path. */
     fun controlUrl(host: String): String? {
+        // ws:// only works where the build allows cleartext (the emulator test).
+        val scheme = if (host.trim().startsWith("ws://")) "ws" else "wss"
         var h = host.trim().substringAfter("://").substringBefore('/')
         if (h.isEmpty() || h.any { it.isWhitespace() || it == '@' }) return null
         if (':' !in h) h = "$h:8796"
-        return "wss://$h/control"
+        return "$scheme://$h/control"
     }
 }

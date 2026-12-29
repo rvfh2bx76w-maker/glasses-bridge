@@ -27,6 +27,7 @@ class LogicTest {
     @Test fun addresses() {
         assertEquals("wss://box.ts.net:8796/control", Protocol.controlUrl(" box.ts.net "))
         assertEquals("wss://box.ts.net:9/control", Protocol.controlUrl("https://box.ts.net:9/x"))
+        assertEquals("ws://10.0.2.2:8797/control", Protocol.controlUrl("ws://10.0.2.2:8797"))
         assertNull(Protocol.controlUrl(""))
         assertNull(Protocol.controlUrl("a b"))
     }

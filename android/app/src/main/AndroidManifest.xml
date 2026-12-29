@@ -25,8 +25,8 @@
         android:label="Glasses Bridge"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <!-- "0" is Meta's Developer Mode (turn it on in the Meta AI app). -->
-        <meta-data android:name="com.meta.wearable.mwdat.APPLICATION_ID" android:value="0" />
-        <meta-data android:name="com.meta.wearable.mwdat.CLIENT_TOKEN" android:value="0" />
+        <meta-data android:name="com.meta.wearable.mwdat.APPLICATION_ID" android:value="@string/mwdat_developer_mode" />
+        <meta-data android:name="com.meta.wearable.mwdat.CLIENT_TOKEN" android:value="@string/mwdat_developer_mode" />
         <meta-data android:name="com.meta.wearable.mwdat.ANALYTICS_OPT_OUT" android:value="true" />
 
         <activity

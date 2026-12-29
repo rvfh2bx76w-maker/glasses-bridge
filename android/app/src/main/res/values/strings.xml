@@ -1,0 +1,4 @@
+<resources>
+    <!-- A string resource so the SDK reads it as text; a literal 0 is read as a number and ignored. -->
+    <string name="mwdat_developer_mode" translatable="false">0</string>
+</resources>

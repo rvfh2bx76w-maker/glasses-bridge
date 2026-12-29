@@ -151,7 +151,7 @@ class SessionService : LifecycleService() {
         }
     }
 
-    private fun heard(text: String, final: Boolean) {
+    internal fun heard(text: String, final: Boolean) {
         if (mode == Mode.BRIDGE) {
             link?.send("speech", JSONObject().put("text", text).put("final", final).put("seq", seq)
                 .put("source", if (glassesEars) "glasses" else "phone"))
