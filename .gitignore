@@ -8,3 +8,8 @@ Local.xcconfig
 server/config.json
 data/
 __pycache__/
+
+# Android
+android/.gradle/
+android/**/build/
+android/local.properties
