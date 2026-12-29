@@ -66,6 +66,8 @@ class AppTest {
             shot("collect")
             val photos = File(context.filesDir, "sessions").walk().filter { it.extension == "jpg" }.toList()
             assertTrue("the phone camera saved no photo", photos.isNotEmpty())
+            // Let go of the camera so the next test can use it.
+            scenario.onActivity { it.window.decorView.findViewWithText("Stop")!!.performClick() }
         }
     }
 
@@ -115,7 +117,7 @@ class AppTest {
             waitFor("capture: ${s.status}") { "capture" in s.status }
             for (n in 1..3) {
                 main { s.takePhoto() }
-                waitFor("photo $n: ${s.status}") { "$n photos" in s.status }
+                waitFor({ "photo $n: ${s.status} ${s.lines}" }) { "$n photos" in s.status }
             }
             main { s.heard("done", true) }
             waitFor("describe: ${s.status}") { "describe" in s.status }
@@ -127,10 +129,13 @@ class AppTest {
         }
     }
 
-    private fun waitFor(what: String, seconds: Int = 30, ready: () -> Boolean) {
-        val end = System.currentTimeMillis() + seconds * 1000
+    private fun waitFor(what: String, ready: () -> Boolean) = waitFor({ what }, ready)
+
+    /** [what] is read only on failure, so it shows the state at the time of the timeout. */
+    private fun waitFor(what: () -> String, ready: () -> Boolean) {
+        val end = System.currentTimeMillis() + 30_000
         while (!ready()) {
-            if (System.currentTimeMillis() > end) throw AssertionError("Timed out waiting for $what")
+            if (System.currentTimeMillis() > end) throw AssertionError("Timed out waiting for ${what()}")
             Thread.sleep(200)
         }
     }

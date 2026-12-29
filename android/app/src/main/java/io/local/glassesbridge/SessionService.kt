@@ -26,6 +26,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -183,7 +184,7 @@ class SessionService : LifecycleService() {
         changed()
     }
 
-    fun takePhoto() {
+    fun takePhoto(tries: Int = 8) {
         if (mode == null || busy) return
         busy = true
         val g = glasses
@@ -198,7 +199,9 @@ class SessionService : LifecycleService() {
         val cap = capture
         if (cap == null) {
             busy = false
-            note("The camera isn't ready.")
+            // The camera is still opening right after a start: try again shortly.
+            if (tries > 0) lifecycleScope.launch { delay(500); takePhoto(tries - 1) }
+            else note("The camera isn't ready.")
             return
         }
         val file = File.createTempFile("shot", ".jpg", cacheDir)
