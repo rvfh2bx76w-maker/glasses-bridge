@@ -1,5 +1,6 @@
 package io.local.glassesbridge
 
+import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.os.IBinder
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.ScrollView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -66,6 +68,18 @@ class AppTest {
             shot("collect")
             val photos = File(context.filesDir, "sessions").walk().filter { it.extension == "jpg" }.toList()
             assertTrue("the phone camera saved no photo", photos.isNotEmpty())
+            // Pictures of the rest of the screen and the share sheet, for the docs.
+            scenario.onActivity {
+                val root = it.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ScrollView
+                root.fullScroll(View.FOCUS_DOWN)
+            }
+            Thread.sleep(1000)
+            shot("settings")
+            scenario.onActivity { it.window.decorView.findViewWithText("Share to AI")!!.performClick() }
+            Thread.sleep(3000)
+            shot("share")
+            instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            Thread.sleep(1500)
             // Let go of the camera so the next test can use it.
             scenario.onActivity { it.window.decorView.findViewWithText("Stop")!!.performClick() }
         }
