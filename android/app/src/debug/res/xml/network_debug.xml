@@ -1,0 +1,6 @@
+<!-- Plain ws:// only to the emulator's host, for the test against server/conductor.py. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>10.0.2.2</domain>
+    </domain-config>
+</network-security-config>
