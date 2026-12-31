@@ -113,7 +113,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     started = true
     Bridge.update { it.copy(running = true) }
     Dat.init(ctx)
-    glasses.handsFree = prefs.handsFree
+    glasses.setHandsFree(prefs.handsFree)
     glasses.start()
     control.start()
     media.start()

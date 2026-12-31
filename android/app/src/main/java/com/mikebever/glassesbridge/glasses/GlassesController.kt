@@ -67,7 +67,7 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
   private val tag = "GB.Glasses"
   private val selector = AutoDeviceSelector()
 
-  @Volatile var handsFree = true
+  @Volatile private var handsFree = true
   @Volatile private var running = false
 
   private var session: DeviceSession? = null
