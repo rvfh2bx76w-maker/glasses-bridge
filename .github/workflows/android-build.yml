@@ -36,24 +36,22 @@ jobs:
           java-version: "21"
           cache: gradle
 
-      - name: Install Android SDK platform 37
+      - name: Accept Android SDK licenses
+        # AGP downloads the compileSdk 37 platform and build tools it needs by itself.
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKM" ]; then SDKM="$(command -v sdkmanager)"; fi
           yes | "$SDKM" --licenses > /dev/null || true
-          if [ ! -d "$ANDROID_HOME/platforms/android-37" ]; then
-            "$SDKM" --install "platforms;android-37" || echo "sdkmanager could not install android-37; AGP will try"
-          fi
-          ls "$ANDROID_HOME/platforms" || true
 
       - name: Build, unit tests, lint
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace assembleDebug testDebugUnitTest lint
 
-      - name: Test summary
+      - name: Lint and test summary
         if: always()
         run: |
+          cat app/build/reports/lint-results-debug.txt 2>/dev/null || true
           for f in app/build/test-results/testDebugUnitTest/*.xml; do
             grep -o '<testsuite name="[^"]*" tests="[0-9]*" skipped="[0-9]*" failures="[0-9]*" errors="[0-9]*"' "$f" || true
           done
