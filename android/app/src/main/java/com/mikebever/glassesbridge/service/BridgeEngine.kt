@@ -1,0 +1,776 @@
+package com.mikebever.glassesbridge.service
+
+import android.Manifest
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.meta.wearable.dat.camera.types.VideoFrame
+import com.meta.wearable.dat.inputs.types.CapturePressType
+import com.meta.wearable.dat.inputs.types.InputEvent
+import com.mikebever.glassesbridge.BuildConfig
+import com.mikebever.glassesbridge.GlassesBridgeApp
+import com.mikebever.glassesbridge.MainActivity
+import com.mikebever.glassesbridge.R
+import com.mikebever.glassesbridge.audio.LiveAudio
+import com.mikebever.glassesbridge.audio.Speaker
+import com.mikebever.glassesbridge.core.Envelope
+import com.mikebever.glassesbridge.core.HevcPacker
+import com.mikebever.glassesbridge.core.LiveEvent
+import com.mikebever.glassesbridge.core.LiveProtocol
+import com.mikebever.glassesbridge.core.LocalCommand
+import com.mikebever.glassesbridge.core.LocalCommands
+import com.mikebever.glassesbridge.core.MediaFrame
+import com.mikebever.glassesbridge.core.ServerReach
+import com.mikebever.glassesbridge.core.ServerUrl
+import com.mikebever.glassesbridge.core.TranscriptLog
+import com.mikebever.glassesbridge.glasses.Dat
+import com.mikebever.glassesbridge.glasses.GlassesController
+import com.mikebever.glassesbridge.net.ServerProbe
+import com.mikebever.glassesbridge.net.WsLink
+import com.mikebever.glassesbridge.video.LiveFrameGrabber
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Everything the service runs: the glasses, the two server links (/control, /glasses), Live
+ * (/live) and the phone's voice. The screens only send it actions and read [Bridge].
+ */
+class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) : GlassesController.Listener {
+  private val tag = "GB.Engine"
+  val prefs = Prefs(ctx)
+  private val speaker = Speaker(ctx)
+  private val glasses = GlassesController(scope, this)
+
+  private val client =
+      OkHttpClient.Builder()
+          .connectTimeout(10, TimeUnit.SECONDS)
+          .readTimeout(0, TimeUnit.SECONDS)
+          .pingInterval(15, TimeUnit.SECONDS)
+          .build()
+
+  private val control =
+      WsLink("control", client, scope, { ServerUrl.socket(prefs.serverUrl, "/control") }, prefs::authHeaders, ControlListener())
+  private val media =
+      WsLink("glasses", client, scope, { ServerUrl.socket(prefs.serverUrl, "/glasses") }, prefs::authHeaders, MediaListener())
+
+  private var started = false
+  private var listenMode = "off"
+  private var speechSeq = 1
+  private var helloJob: Job? = null
+
+  // video to the server
+  private val packer = HevcPacker()
+  private val keyframeSent = MutableStateFlow(false)
+  private var frames = 0
+  private var bytes = 0L
+  private var statsJob: Job? = null
+
+  // Read screen
+  private var readJob: Job? = null
+  private var screenResult: CompletableDeferred<JSONObject>? = null
+
+  // Live
+  @Volatile private var liveWanted = false
+  @Volatile private var liveReady = false
+  private var live: WsLink? = null
+  private var liveAudio: LiveAudio? = null
+  private var grabber: LiveFrameGrabber? = null
+  private val transcript = TranscriptLog()
+  private var liveRestarts = ArrayList<Long>()
+  private var conductorSeqOpen = false
+
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var wifiLock: WifiManager.WifiLock? = null
+  private var netCallback: ConnectivityManager.NetworkCallback? = null
+
+  // ------------------------------------------------------------------ lifecycle
+
+  fun start() {
+    if (started) return
+    started = true
+    Bridge.update { it.copy(running = true) }
+    Dat.init(ctx)
+    glasses.setHandsFree(prefs.handsFree)
+    glasses.start()
+    control.start()
+    media.start()
+    scope.launch { control.status.collect { s -> Bridge.update { it.copy(control = s, linkDetail = control.lastError) } } }
+    scope.launch { media.status.collect { s -> Bridge.update { it.copy(media = s) } } }
+    scope.launch { refresh() }
+    scope.launch {
+      // While the server is down, re-check /health every 30 s so Setup says why.
+      while (isActive) {
+        delay(30_000)
+        if (!control.up) ServerProbe.check(prefs)
+      }
+    }
+    scope.launch {
+      while (isActive) {
+        delay(1_000)
+        holdLocks(glasses.videoWanted || liveWanted)
+        if (liveWanted) Bridge.update { it.copy(live = it.live.copy(speaking = liveAudio?.playing == true)) }
+      }
+    }
+    watchNetwork()
+  }
+
+  fun shutdown() {
+    if (!started) return
+    started = false
+    stopLive(say = false, now = true)
+    readJob?.cancel()
+    glasses.stop()
+    control.stop()
+    media.stop()
+    speaker.shutdown()
+    holdLocks(false)
+    netCallback?.let { ctx.getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+    netCallback = null
+    Bridge.update {
+      it.copy(running = false, control = LinkStatus.OFF, media = LinkStatus.OFF, live = LiveUi(), read = ReadUi())
+    }
+  }
+
+  /** Re-check what Setup shows: glasses permissions and the server. */
+  suspend fun refresh() {
+    Dat.init(ctx)
+    Dat.refreshPermissions()
+    ServerProbe.check(prefs)
+  }
+
+  fun settingsChanged() {
+    glasses.setHandsFree(prefs.handsFree)
+    control.reconnectNow(force = true)
+    media.reconnectNow(force = true)
+    scope.launch { ServerProbe.check(prefs) }
+  }
+
+  private fun watchNetwork() {
+    val cm = ctx.getSystemService(ConnectivityManager::class.java)
+    val cb =
+        object : ConnectivityManager.NetworkCallback() {
+          override fun onAvailable(network: Network) {
+            control.reconnectNow()
+            media.reconnectNow()
+            live?.reconnectNow()
+          }
+        }
+    try {
+      cm.registerDefaultNetworkCallback(cb)
+      netCallback = cb
+    } catch (e: Exception) {
+      Log.w(tag, "network callback: $e")
+    }
+  }
+
+  private fun holdLocks(on: Boolean) {
+    if (on) {
+      if (wakeLock?.isHeld != true) {
+        wakeLock =
+            ctx.getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GlassesBridge:stream")
+                .apply {
+                  setReferenceCounted(false)
+                  acquire(4 * 60 * 60 * 1000L)
+                }
+      }
+      if (liveWanted && wifiLock == null) {
+        wifiLock =
+            ctx.applicationContext
+                .getSystemService(WifiManager::class.java)
+                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "GlassesBridge:live")
+                ?.apply {
+              setReferenceCounted(false)
+              acquire()
+            }
+      }
+    } else {
+      wakeLock?.let { if (it.isHeld) it.release() }
+      wakeLock = null
+    }
+    if ((!on || !liveWanted) && wifiLock != null) {
+      wifiLock?.let { if (it.isHeld) it.release() }
+      wifiLock = null
+    }
+  }
+
+  // ------------------------------------------------------------------ actions from the screens
+
+  fun onAction(action: String, arg: String?) {
+    when (action) {
+      ACTION_LIVE_TOGGLE -> if (liveWanted) stopLive() else startLive()
+      ACTION_LIVE_START -> startLive()
+      ACTION_LIVE_STOP -> stopLive()
+      ACTION_READ_SCREEN -> readScreen()
+      ACTION_MODULE -> arg?.let { startModule(it) }
+      ACTION_CMD -> arg?.let { sendCmd(it) }
+      ACTION_REFRESH -> scope.launch { refresh() }
+      ACTION_SETTINGS -> settingsChanged()
+      ACTION_RESTART_GLASSES -> glasses.restartSession()
+    }
+  }
+
+  private fun problem(message: String, speak: Boolean = false, short: String = message) {
+    Bridge.error(message)
+    if (speak) speaker.say(short, interrupt = false)
+  }
+
+  // ------------------------------------------------------------------ /control
+
+  private inner class ControlListener : WsLink.Listener {
+    override fun onOpen() {
+      sendHello()
+      scope.launch { ServerProbe.check(prefs) }
+    }
+
+    override fun onText(text: String) {
+      val e = Envelope.parse(text) ?: return
+      scope.launch { onControl(e.type, e.payload) }
+    }
+
+    override fun onDown(reason: String) {
+      listenMode = "off"
+      Bridge.update { it.copy(listen = "off") }
+    }
+  }
+
+  private fun controlHello(): JSONObject =
+      JSONObject()
+          .put("app", "GlassesBridge-Android")
+          .put("version", BuildConfig.VERSION_NAME)
+          .put("platform", "android")
+          .put(
+              "capabilities",
+              JSONObject()
+                  .put("inputs", glasses.inputsAvailable)
+                  .put("speech", if (glasses.speechAvailable) "glasses" else "none")
+                  .put("voice_invocation", false)
+                  .put("tts", true)
+                  .put("standby", glasses.inputsAvailable || glasses.speechAvailable))
+          .put("features", JSONArray(listOf("jobs", "welcome", "say")))
+
+  private fun sendHello() {
+    control.sendText(Envelope.build("hello", controlHello()))
+  }
+
+  override fun onCapabilitiesChanged() {
+    helloJob?.cancel()
+    helloJob =
+        scope.launch {
+          delay(300)
+          sendHello()
+        }
+  }
+
+  private fun onControl(type: String, p: JSONObject) {
+    when (type) {
+      "welcome" -> {
+        val mods = LinkedHashMap<String, String>()
+        val arr = p.optJSONArray("modules") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+          val m = arr.optJSONObject(i) ?: continue
+          mods[m.optString("id")] = m.optString("title", m.optString("id"))
+        }
+        Bridge.update { it.copy(modules = mods, server = it.server.copy(version = p.optString("server_version", it.server.version))) }
+      }
+      "say" -> {
+        val text = p.optString("text")
+        speaker.say(text, p.optBoolean("interrupt", true))
+        Bridge.update { st -> st.copy(module = st.module.copy(said = (st.module.said + text).takeLast(6))) }
+      }
+      "chime" -> speaker.chime(p.optString("name", "ok"))
+      "listen" -> {
+        listenMode = p.optString("mode", "off")
+        Bridge.update { it.copy(listen = listenMode) }
+      }
+      "capture" -> if (p.optString("action") == "photo") scope.launch { takePhotoForServer() }
+      "stream" -> if (p.optBoolean("on")) glasses.holdVideo("server", 120_000) else glasses.releaseVideo("server")
+      "state" -> Bridge.update { st -> st.copy(module = moduleFrom(p, st.module)) }
+      "job" -> Unit // the state message carries what the screen shows
+      "notify" -> notifyUser(p.optString("title", "Glasses Bridge"), p.optString("body"), p.optBoolean("only_if_background", true))
+      "pong" -> Unit
+      else -> Log.i(tag, "control: unhandled $type")
+    }
+  }
+
+  private fun moduleFrom(p: JSONObject, old: ModuleUi): ModuleUi {
+    val opts = ArrayList<String>()
+    p.optJSONArray("options")?.let { a -> for (i in 0 until a.length()) opts += a.optString(i) }
+    val phase = p.optString("phase", "idle")
+    return old.copy(
+        phase = phase,
+        module = p.optString("module", ""),
+        title = p.optString("module_title", ""),
+        photos = p.optInt("photos", 0),
+        minPhotos = p.optInt("min_photos", 0),
+        maxPhotos = p.optInt("max_photos", 0),
+        transcript = p.optString("transcript", ""),
+        question = p.optString("question", ""),
+        options = opts,
+        status = p.optString("status", ""),
+        hint = p.optString("hint", ""),
+        said = if (phase == "idle" && old.phase != "idle") emptyList() else old.said,
+        starting = "",
+    )
+  }
+
+  private fun startModule(id: String) {
+    if (!control.up) {
+      problem("Not connected to EVO-X1, so the module can't start. Check Tailscale.", speak = true, short = "Server not connected.")
+      return
+    }
+    val title = Bridge.state.value.modules[id] ?: id
+    Bridge.update { it.copy(module = it.module.copy(starting = title)) }
+    control.sendText(Envelope.build("cmd", JSONObject().put("name", "module").put("arg", id)))
+  }
+
+  private fun sendCmd(name: String) {
+    if (!control.up) {
+      problem("Not connected to EVO-X1.")
+      return
+    }
+    control.sendText(Envelope.build("cmd", JSONObject().put("name", name)))
+  }
+
+  private suspend fun takePhotoForServer() {
+    val jpeg = glasses.capturePhotoJpeg()
+    if (jpeg == null) {
+      problem("The glasses didn't take a photo.", speak = true)
+      return
+    }
+    val sent = control.sendBinary(MediaFrame.encode(MediaFrame.KIND_JPEG, false, System.currentTimeMillis() * 1000, jpeg))
+    if (!sent) problem("That photo didn't reach the server.", speak = true)
+  }
+
+  private fun notifyUser(title: String, body: String, onlyIfBackground: Boolean) {
+    if (body.isBlank() || (onlyIfBackground && Bridge.uiVisible)) return
+    if (Build.VERSION.SDK_INT >= 33 &&
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+      return
+    }
+    val open =
+        PendingIntent.getActivity(
+            ctx, 1, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    val n =
+        NotificationCompat.Builder(ctx, GlassesBridgeApp.CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_stat_glasses)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+    ctx.getSystemService(NotificationManager::class.java).notify(NOTIFY_ALERT, n)
+  }
+
+  // ------------------------------------------------------------------ glasses input and speech
+
+  override fun onInput(event: InputEvent) {
+    if (liveWanted && event is InputEvent.Capture &&
+        (event.pressType == CapturePressType.HOLD || event.pressType == CapturePressType.DOUBLE_PRESS)) {
+      scope.launch { stopLive() }
+      return
+    }
+    val p = JSONObject()
+    when (event) {
+      is InputEvent.Capture ->
+          p.put("kind", "capture")
+              .put(
+                  "press",
+                  when (event.pressType) {
+                    CapturePressType.SHORT_PRESS -> "shortPress"
+                    CapturePressType.HOLD -> "hold"
+                    CapturePressType.DOUBLE_PRESS -> "doublePress"
+                  })
+      is InputEvent.Select -> p.put("kind", "select")
+      is InputEvent.Back -> p.put("kind", "back")
+      is InputEvent.Nav -> p.put("kind", "nav").put("direction", event.direction.name.lowercase())
+      is InputEvent.Button -> p.put("kind", "button").put("press", event.button.name.lowercase())
+      else -> return
+    }
+    control.sendText(Envelope.build("input", p))
+  }
+
+  override fun onTranscript(text: String, isFinal: Boolean) {
+    // Never treat our own prompts as the user talking.
+    if (speaker.busy() || liveWanted) return
+    if (isFinal) {
+      when (LocalCommands.match(text)) {
+        LocalCommand.GO_LIVE -> {
+          scope.launch { startLive() }
+          return
+        }
+        LocalCommand.STOP_LIVE -> return
+        null -> Unit
+      }
+    }
+    if (listenMode == "off") return
+    sendSpeech(text, isFinal, "glasses")
+  }
+
+  private fun sendSpeech(text: String, isFinal: Boolean, source: String) {
+    control.sendText(
+        Envelope.build(
+            "speech", JSONObject().put("text", text).put("final", isFinal).put("seq", speechSeq).put("source", source)))
+    if (isFinal) speechSeq++
+  }
+
+  override fun onProblem(message: String, speak: Boolean) {
+    problem(message, speak)
+  }
+
+  // ------------------------------------------------------------------ video
+
+  override fun onVideoFrame(frame: VideoFrame) {
+    if (!frame.isCompressed) return
+    val buf = frame.buffer.duplicate()
+    val data = ByteArray(buf.remaining())
+    buf.get(data)
+    val pts = frame.presentationTimeUs
+    if (media.up) {
+      if (media.queued() > MAX_VIDEO_BACKLOG) packer.resync()
+      val packed = packer.pack(data, pts)
+      for (f in packed.frames) {
+        if (!media.sendBinary(f)) {
+          packer.resync()
+          break
+        }
+        bytes += f.size
+      }
+      if (packed.frames.isNotEmpty()) frames++
+      if (packed.keyframe && packed.frames.isNotEmpty()) keyframeSent.value = true
+      ensureStats()
+    }
+    grabber?.feed(data, pts, frame.width, frame.height)
+  }
+
+  override fun onVideoStopped() {
+    keyframeSent.value = false
+    packer.reset()
+  }
+
+  private fun ensureStats() {
+    if (statsJob?.isActive == true) return
+    statsJob =
+        scope.launch {
+          var lastFrames = frames
+          var lastBytes = bytes
+          while (isActive && glasses.videoWanted) {
+            delay(1_000)
+            val f = frames - lastFrames
+            val b = bytes - lastBytes
+            lastFrames = frames
+            lastBytes = bytes
+            media.sendText(
+                Envelope.build("stats", JSONObject().put("frames", frames).put("fps", f).put("bytesPerSecond", b)))
+          }
+        }
+  }
+
+  private inner class MediaListener : WsLink.Listener {
+    override fun onOpen() {
+      packer.resync()
+      keyframeSent.value = false
+      media.sendText(
+          Envelope.build(
+              "hello",
+              JSONObject()
+                  .put("app", "GlassesBridge-Android")
+                  .put("version", BuildConfig.VERSION_NAME)
+                  .put("video", JSONObject().put("codec", "hvc1").put("fps", GlassesController.FRAME_RATE))))
+    }
+
+    override fun onText(text: String) {
+      val e = Envelope.parse(text) ?: return
+      if (e.type == "screen.result") {
+        val d = screenResult
+        if (d != null && !d.isCompleted) d.complete(e.payload) else scope.launch { showScreenResult(e.payload, fromApp = false) }
+      }
+    }
+
+    override fun onDown(reason: String) {
+      keyframeSent.value = false
+    }
+  }
+
+  // ------------------------------------------------------------------ Read screen
+
+  private fun readScreen() {
+    if (readJob?.isActive == true) return
+    if (!media.up) {
+      Bridge.update { it.copy(read = ReadUi(ReadPhase.FAILED, error = "Not connected to EVO-X1. Check Tailscale.")) }
+      speaker.say("Server not connected.", interrupt = false)
+      return
+    }
+    Bridge.update { it.copy(read = ReadUi(ReadPhase.STARTING_VIDEO)) }
+    readJob =
+        scope.launch {
+          glasses.holdVideo("read", 30_000)
+          val flowing = withTimeoutOrNull(15_000) { keyframeSent.first { it } }
+          if (flowing == null) {
+            glasses.releaseVideo("read")
+            Bridge.update {
+              it.copy(read = ReadUi(ReadPhase.FAILED, error = "The glasses video didn't start. Make sure the glasses are on and unfolded."))
+            }
+            speaker.say("The video didn't start.", interrupt = false)
+            return@launch
+          }
+          speaker.say("Hold still.")
+          delay(400)
+          val d = CompletableDeferred<JSONObject>()
+          screenResult = d
+          Bridge.update { it.copy(read = ReadUi(ReadPhase.READING)) }
+          media.sendText(Envelope.build("screen.capture", JSONObject().put("seconds", 2)))
+          val result = withTimeoutOrNull(30_000) { d.await() }
+          screenResult = null
+          glasses.releaseVideo("read")
+          if (result == null) {
+            Bridge.update { it.copy(read = ReadUi(ReadPhase.FAILED, error = "The server didn't answer in time.")) }
+            speaker.say("Reading the screen timed out.", interrupt = false)
+          } else {
+            showScreenResult(result, fromApp = true)
+          }
+        }
+  }
+
+  private fun showScreenResult(p: JSONObject, fromApp: Boolean) {
+    val ok = p.optString("state") == "done"
+    val text = p.optString("text", "")
+    val spoken = p.optBoolean("spoken", false)
+    if (ok) {
+      Bridge.update { it.copy(read = ReadUi(ReadPhase.DONE, text = text.ifBlank { "No text found." })) }
+      if (!spoken && fromApp) {
+        speaker.say(if (text.isBlank()) "I couldn't find any text." else "The screen says: " + text.take(400))
+      }
+    } else {
+      val err = p.optString("error").ifBlank { "The server couldn't read it." }
+      Bridge.update { it.copy(read = ReadUi(ReadPhase.FAILED, error = err)) }
+      if (!spoken && fromApp) speaker.say("I couldn't read the screen.")
+    }
+  }
+
+  // ------------------------------------------------------------------ Live
+
+  private fun micGranted() =
+      ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+  @Synchronized
+  fun startLive() {
+    if (liveWanted) return
+    if (!micGranted()) {
+      problem("Live needs the microphone permission. Open Setup and tap Allow.")
+      return
+    }
+    liveWanted = true
+    liveReady = false
+    liveRestarts.clear()
+    transcript.clear()
+    Bridge.update { it.copy(live = LiveUi(LivePhase.CONNECTING)) }
+    onLiveChanged?.invoke(true)
+
+    glasses.pauseSpeech()
+    speaker.commMode = true
+    val audio = LiveAudio(ctx, onMic = { pcm -> if (liveReady) live?.sendBinary(LiveProtocol.mic(pcm)) }, micAllowed = { !speaker.busy() })
+    liveAudio = audio
+    scope.launch {
+      val route = audio.start()
+      Bridge.update {
+        it.copy(live = it.live.copy(route = if (route == LiveAudio.Route.GLASSES) "Glasses" else "Phone"))
+      }
+      if (route == LiveAudio.Route.PHONE) {
+        problem("Glasses audio isn't connected as a headset, so Live is using the phone's mic and speaker.")
+      }
+    }
+    grabber = LiveFrameGrabber { jpeg -> if (liveReady) live?.sendBinary(LiveProtocol.frame(jpeg)) }
+    glasses.holdVideo("live")
+    holdLocks(true)
+    val link =
+        WsLink("live", client, scope, { ServerUrl.socket(prefs.serverUrl, "/live") }, prefs::authHeaders, LiveListener())
+    live = link
+    link.start()
+    speaker.chime("start")
+  }
+
+  @Synchronized
+  fun stopLive(say: Boolean = true, now: Boolean = false) {
+    if (!liveWanted) return
+    liveWanted = false
+    liveReady = false
+    finishConductorUtterance()
+    val link = live
+    live = null
+    link?.sendText(LiveProtocol.stopMessage())
+    if (now) {
+      link?.stop()
+    } else {
+      scope.launch {
+        delay(300) // let the stop message go out first
+        link?.stop()
+      }
+    }
+    val audio = liveAudio
+    liveAudio = null
+    grabber?.close()
+    grabber = null
+    glasses.releaseVideo("live")
+    speaker.commMode = false
+    if (now) {
+      audio?.stop() // shutting down: release the headset link before the scope goes away
+    } else {
+      scope.launch {
+        // Hand the glasses mic back to voice commands once the headset link is released.
+        withContext(Dispatchers.IO) { audio?.stop() }
+        if (!liveWanted) glasses.resumeSpeech()
+      }
+    }
+    transcript.closeOpen()
+    Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.OFF, speaking = false, note = "")) }
+    onLiveChanged?.invoke(false)
+    if (say) speaker.chime("end")
+  }
+
+  /** The service updates its notification (and microphone type) when Live starts or stops. */
+  var onLiveChanged: ((Boolean) -> Unit)? = null
+
+  private inner class LiveListener : WsLink.Listener {
+    override fun onOpen() {
+      live?.sendText(LiveProtocol.startMessage())
+    }
+
+    override fun onText(text: String) {
+      val ev = LiveProtocol.parse(text) ?: return
+      scope.launch { onLive(ev) }
+    }
+
+    override fun onBinary(bytes: ByteArray) {
+      LiveProtocol.voice(bytes)?.let { liveAudio?.play(it) }
+    }
+
+    override fun onDown(reason: String) {
+      if (!liveWanted) return
+      liveReady = false
+      Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.RECONNECTING, note = reason)) }
+    }
+  }
+
+  private fun onLive(ev: LiveEvent) {
+    if (!liveWanted) return
+    when (ev) {
+      is LiveEvent.Ready -> {
+        liveReady = true
+        Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.READY, note = "")) }
+      }
+      is LiveEvent.Transcript -> {
+        if (ev.role == "user" && transcript.openText("model").isNotEmpty()) transcript.closeOpen()
+        if (ev.role != "user") finishConductorUtterance()
+        val lines = transcript.add(ev.role, ev.text)
+        Bridge.update { it.copy(live = it.live.copy(transcript = lines)) }
+        if (ev.role == "user") {
+          val heard = transcript.openText("user")
+          if (LocalCommands.endsWithStopLive(heard)) {
+            stopLive()
+            return
+          }
+          // A module started from Live (Gemini's start_module) still needs to hear the answers.
+          if (listenMode != "off") {
+            sendSpeech(heard, false, "live")
+            conductorSeqOpen = true
+          }
+        }
+      }
+      LiveEvent.Interrupted -> liveAudio?.flushPlayback()
+      LiveEvent.TurnComplete -> {
+        finishConductorUtterance()
+        Bridge.update { it.copy(live = it.live.copy(transcript = transcript.closeOpen())) }
+      }
+      is LiveEvent.Tool -> {
+        val line = "${ev.name.replace('_', ' ')}: ${ev.status}" + if (ev.summary.isNotBlank()) " (${ev.summary})" else ""
+        Bridge.update { it.copy(live = it.live.copy(transcript = transcript.note(line))) }
+      }
+      is LiveEvent.Error -> {
+        liveReady = false
+        Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.RECONNECTING, note = ev.message)) }
+        restartGemini(ev.message)
+      }
+      is LiveEvent.GoAway -> Bridge.update { it.copy(live = it.live.copy(note = "Gemini is ending this session; reconnecting.")) }
+      LiveEvent.Stopped -> {
+        // We didn't ask (stopLive clears liveWanted first): start Gemini again.
+        liveReady = false
+        restartGemini("Gemini stopped")
+      }
+      is LiveEvent.Unknown -> Unit
+    }
+  }
+
+  private fun finishConductorUtterance() {
+    if (!conductorSeqOpen) return
+    conductorSeqOpen = false
+    val heard = transcript.openText("user")
+    if (heard.isNotBlank() && listenMode != "off") sendSpeech(heard, true, "live")
+  }
+
+  private fun restartGemini(why: String) {
+    val now = System.currentTimeMillis()
+    liveRestarts.removeAll { now - it > 60_000 }
+    if (liveRestarts.size >= 3) {
+      problem("Live stopped: $why", speak = true, short = "Live stopped.")
+      stopLive(say = false)
+      return
+    }
+    liveRestarts += now
+    scope.launch {
+      delay(1_500L * liveRestarts.size)
+      if (liveWanted) live?.sendText(LiveProtocol.startMessage())
+    }
+  }
+
+  // ------------------------------------------------------------------ summary for the notification
+
+  fun summary(s: UiState): String =
+      when {
+        s.live.phase == LivePhase.READY -> "Live is on"
+        s.live.phase != LivePhase.OFF -> "Live: connecting..."
+        s.control == LinkStatus.UP && s.glasses.connected -> "Connected to glasses and EVO-X1"
+        s.control == LinkStatus.UP -> "EVO-X1 connected; glasses not connected"
+        s.server.reach == ServerReach.NOT_ALLOWED -> "EVO-X1 refused this phone"
+        else -> "Reconnecting to EVO-X1..."
+      }
+
+  companion object {
+    const val ACTION_LIVE_TOGGLE = "live_toggle"
+    const val ACTION_LIVE_START = "live_start"
+    const val ACTION_LIVE_STOP = "live_stop"
+    const val ACTION_READ_SCREEN = "read_screen"
+    const val ACTION_MODULE = "module"
+    const val ACTION_CMD = "cmd"
+    const val ACTION_REFRESH = "refresh"
+    const val ACTION_SETTINGS = "settings"
+    const val ACTION_RESTART_GLASSES = "restart_glasses"
+    const val NOTIFY_ALERT = 2
+    private const val MAX_VIDEO_BACKLOG = 1_500_000L
+  }
+}

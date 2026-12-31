@@ -1,0 +1,114 @@
+package com.mikebever.glassesbridge.service
+
+import com.mikebever.glassesbridge.core.Registration
+import com.mikebever.glassesbridge.core.ServerReach
+import com.mikebever.glassesbridge.core.Tri
+import com.mikebever.glassesbridge.core.TranscriptLine
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class LinkStatus {
+  OFF,
+  CONNECTING,
+  UP,
+  DOWN,
+}
+
+data class GlassesUi(
+    val registration: Registration = Registration.NOT_STARTED,
+    val devMode: Boolean = false,
+    val connected: Boolean = false,
+    /** Glasses paired with Meta AI that the toolkit knows about. */
+    val devices: Int = 0,
+    val name: String = "",
+    val battery: Int? = null,
+    val session: String = "off",
+    val video: String = "off",
+    val speech: Boolean = false,
+    val inputs: Boolean = false,
+    val camera: Tri = Tri.UNKNOWN,
+    val mic: Tri = Tri.UNKNOWN,
+    val updateNeeded: Boolean = false,
+)
+
+enum class LivePhase {
+  OFF,
+  CONNECTING,
+  READY,
+  RECONNECTING,
+}
+
+data class LiveUi(
+    val phase: LivePhase = LivePhase.OFF,
+    val transcript: List<TranscriptLine> = emptyList(),
+    val route: String = "",
+    val note: String = "",
+    val speaking: Boolean = false,
+)
+
+enum class ReadPhase {
+  IDLE,
+  STARTING_VIDEO,
+  READING,
+  DONE,
+  FAILED,
+}
+
+data class ReadUi(val phase: ReadPhase = ReadPhase.IDLE, val text: String = "", val error: String = "")
+
+/** What the conductor (server/flow.py) last told us, from its `state` and `say` messages. */
+data class ModuleUi(
+    val phase: String = "idle",
+    val module: String = "",
+    val title: String = "",
+    val photos: Int = 0,
+    val minPhotos: Int = 0,
+    val maxPhotos: Int = 0,
+    val transcript: String = "",
+    val question: String = "",
+    val options: List<String> = emptyList(),
+    val status: String = "",
+    val hint: String = "",
+    val said: List<String> = emptyList(),
+    val starting: String = "",
+)
+
+data class ServerUi(
+    val reach: ServerReach = ServerReach.UNKNOWN,
+    val detail: String = "",
+    val version: String = "",
+)
+
+data class UiState(
+    val running: Boolean = false,
+    val control: LinkStatus = LinkStatus.OFF,
+    val media: LinkStatus = LinkStatus.OFF,
+    val linkDetail: String = "",
+    val server: ServerUi = ServerUi(),
+    val glasses: GlassesUi = GlassesUi(),
+    val live: LiveUi = LiveUi(),
+    val read: ReadUi = ReadUi(),
+    val module: ModuleUi = ModuleUi(),
+    val modules: Map<String, String> = emptyMap(),
+    val listen: String = "off",
+    val error: String = "",
+    val errorId: Long = 0,
+)
+
+/** Process-wide state: the service writes it, the screens read it. */
+object Bridge {
+  private val _state = MutableStateFlow(UiState())
+  val state: StateFlow<UiState> = _state.asStateFlow()
+
+  @Volatile var uiVisible: Boolean = false
+
+  fun update(f: (UiState) -> UiState) = _state.update(f)
+
+  fun glasses(f: (GlassesUi) -> GlassesUi) = _state.update { it.copy(glasses = f(it.glasses)) }
+
+  fun error(message: String) = _state.update { it.copy(error = message, errorId = it.errorId + 1) }
+
+  fun clearError(id: Long) = _state.update { if (it.errorId == id) it.copy(error = "") else it }
+}
