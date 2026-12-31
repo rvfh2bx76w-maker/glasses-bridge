@@ -20,6 +20,8 @@ data class GlassesUi(
     val registration: Registration = Registration.NOT_STARTED,
     val devMode: Boolean = false,
     val connected: Boolean = false,
+    /** Glasses paired with Meta AI that the toolkit knows about. */
+    val devices: Int = 0,
     val name: String = "",
     val battery: Int? = null,
     val session: String = "off",

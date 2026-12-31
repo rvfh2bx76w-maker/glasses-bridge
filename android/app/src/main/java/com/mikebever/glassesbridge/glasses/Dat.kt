@@ -108,6 +108,7 @@ object Dat {
                 }
           }
         }
+        Bridge.glasses { it.copy(devices = ids.size) }
         if (ids.isEmpty()) Bridge.glasses { it.copy(connected = false, battery = null) }
       }
     }

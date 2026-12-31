@@ -87,6 +87,7 @@ class HevcPacker {
 
   class Packed(val frames: List<ByteArray>, val keyframe: Boolean)
 
+  @Synchronized
   fun pack(accessUnit: ByteArray, ptsUs: Long, length: Int = accessUnit.size): Packed {
     val nals = Hevc.splitAnnexB(accessUnit, length)
     val picture = ArrayList<ByteArray>(nals.size)
@@ -117,10 +118,12 @@ class HevcPacker {
   }
 
   /** After dropped frames: wait for the next keyframe before sending pictures again. */
+  @Synchronized
   fun resync() {
     started = false
   }
 
+  @Synchronized
   fun reset() {
     params.clear()
     started = false

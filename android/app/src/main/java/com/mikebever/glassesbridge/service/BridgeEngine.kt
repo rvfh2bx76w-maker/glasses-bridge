@@ -140,7 +140,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
   fun shutdown() {
     if (!started) return
     started = false
-    stopLive(say = false)
+    stopLive(say = false, now = true)
     readJob?.cancel()
     glasses.stop()
     control.stop()
@@ -188,7 +188,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
 
   private fun holdLocks(on: Boolean) {
     if (on) {
-      if (wakeLock == null) {
+      if (wakeLock?.isHeld != true) {
         wakeLock =
             ctx.getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GlassesBridge:stream")
@@ -470,7 +470,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
 
   override fun onVideoStopped() {
     keyframeSent.value = false
-    packer.resync()
+    packer.reset()
   }
 
   private fun ensureStats() {
@@ -616,7 +616,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
   }
 
   @Synchronized
-  fun stopLive(say: Boolean = true) {
+  fun stopLive(say: Boolean = true, now: Boolean = false) {
     if (!liveWanted) return
     liveWanted = false
     liveReady = false
@@ -624,9 +624,13 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     val link = live
     live = null
     link?.sendText(LiveProtocol.stopMessage())
-    scope.launch {
-      delay(300)
+    if (now) {
       link?.stop()
+    } else {
+      scope.launch {
+        delay(300) // let the stop message go out first
+        link?.stop()
+      }
     }
     val audio = liveAudio
     liveAudio = null
@@ -634,10 +638,14 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     grabber = null
     glasses.releaseVideo("live")
     speaker.commMode = false
-    scope.launch {
-      // Hand the glasses mic back to voice commands once the headset link is released.
-      withContext(Dispatchers.IO) { audio?.stop() }
-      if (!liveWanted) glasses.resumeSpeech()
+    if (now) {
+      audio?.stop() // shutting down: release the headset link before the scope goes away
+    } else {
+      scope.launch {
+        // Hand the glasses mic back to voice commands once the headset link is released.
+        withContext(Dispatchers.IO) { audio?.stop() }
+        if (!liveWanted) glasses.resumeSpeech()
+      }
     }
     transcript.closeOpen()
     Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.OFF, speaking = false, note = "")) }

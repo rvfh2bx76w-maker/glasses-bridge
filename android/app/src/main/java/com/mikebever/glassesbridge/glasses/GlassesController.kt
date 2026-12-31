@@ -38,6 +38,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -109,12 +111,17 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
           }
         }
     scope.launch {
-      // React to registration and to the glasses coming and going.
-      Bridge.state.collect { st ->
-        if (running && session == null && wantSession(st.glasses.registration, st.glasses.connected)) {
-          ensureSession()
-        }
-      }
+      // React to registration and to the glasses coming and going (not to every screen update).
+      Bridge.state
+          .map { Triple(it.glasses.registration, it.glasses.devices > 0, it.glasses.connected) }
+          .distinctUntilChanged()
+          .collect {
+            if (running && session == null) {
+              sessionBackoff.reset()
+              retrySessionJob?.cancel()
+              ensureSession()
+            }
+          }
     }
   }
 
@@ -127,8 +134,8 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
     endSession()
   }
 
-  private fun wantSession(reg: Registration, connected: Boolean): Boolean =
-      Dat.ready && reg == Registration.REGISTERED && connected && (handsFree || videoWanted)
+  private fun wantSession(reg: Registration, devices: Int): Boolean =
+      Dat.ready && reg == Registration.REGISTERED && devices > 0 && (handsFree || videoWanted)
 
   /** Called when hands-free is switched; attaches or drops the idle capabilities. */
   fun setHandsFree(on: Boolean) {
@@ -144,7 +151,7 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
   fun ensureSession() {
     if (!running || session != null || !Dat.ready) return
     val g = Bridge.state.value.glasses
-    if (!wantSession(g.registration, g.connected)) return
+    if (!wantSession(g.registration, g.devices)) return
     Wearables.createSession(selector)
         .fold(
             onSuccess = { s ->
@@ -156,9 +163,7 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
             onFailure = { error, _ ->
               Log.w(tag, "createSession: ${error.description}")
               Bridge.glasses { it.copy(session = "off") }
-              if (error != DeviceSessionError.NOT_REGISTERED) {
-                listener.onProblem(sessionWords(error), speak = false)
-              }
+              if (!quiet(error)) listener.onProblem(sessionWords(error), speak = false)
               scheduleSessionRetry()
             },
         )
@@ -184,7 +189,10 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
         scope.launch {
           s.errors.collect { error ->
             Log.w(tag, "session error: ${error.description}")
-            listener.onProblem(sessionWords(error), speak = error == DeviceSessionError.DEVICE_NOT_WORN)
+            // "Not connected" is already on the status strip; only say what needs a person.
+            if (!quiet(error) || videoWanted) {
+              listener.onProblem(sessionWords(error), speak = videoWanted && error == DeviceSessionError.DEVICE_NOT_WORN)
+            }
           }
         }
   }
@@ -452,7 +460,6 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
       Log.w(tag, "camera stop: $e")
     }
     session?.let { s -> if (s.state.value == DeviceSessionState.STARTED || s.state.value == DeviceSessionState.PAUSED) s.removeCamera() }
-    listener.onVideoStopped()
   }
 
   private fun clearCameraRefs() {
@@ -462,16 +469,25 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
       camera = null
       _streamState.value = StreamState.STOPPED
       Bridge.glasses { it.copy(video = "off") }
+      listener.onVideoStopped()
     }
   }
+
+  private fun quiet(e: DeviceSessionError) =
+      e == DeviceSessionError.NOT_REGISTERED ||
+          e == DeviceSessionError.NO_ELIGIBLE_DEVICE ||
+          e == DeviceSessionError.DEVICE_DISCONNECTED ||
+          e == DeviceSessionError.DWA_OUT_OF_STU_RANGE
 
   // ---------------------------------------------------------------- photo
 
   /** A still from the glasses as JPEG, starting video for it if needed. Null when it failed. */
   suspend fun capturePhotoJpeg(): ByteArray? {
+    val wasStreaming = _streamState.value == StreamState.STREAMING
     holdVideo("photo", 20_000)
     val streaming = withTimeoutOrNull(12_000) { _streamState.first { it == StreamState.STREAMING } }
     if (streaming == null) return null
+    if (!wasStreaming) delay(1_000) // let exposure settle on a stream that just started
     val cam = camera ?: return null
     var out: ByteArray? = null
     cam.stream
@@ -487,7 +503,6 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
                       buf.get(bytes)
                       BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     }
-                    else -> null
                   })
         }
         .onFailure { e, _ -> Log.w(tag, "capturePhoto: ${e.description}") }

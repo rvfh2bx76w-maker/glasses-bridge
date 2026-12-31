@@ -24,7 +24,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Sell
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.TextSnippet
+import androidx.compose.material.icons.automirrored.filled.TextSnippet
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -112,7 +112,7 @@ fun MainScreen(s: UiState, items: List<SetupItem>, actions: UiActions, onOpenSet
             Modifier.weight(1f),
             "Read screen",
             readSubtitle(s),
-            Icons.Filled.TextSnippet,
+            Icons.AutoMirrored.Filled.TextSnippet,
             busy = s.read.phase == ReadPhase.STARTING_VIDEO || s.read.phase == ReadPhase.READING,
         ) { actions.tile(MainActivity.TILE_READ) }
         Tile(
