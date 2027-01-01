@@ -213,8 +213,14 @@ def clean_name(value, default):
     return v if NAME_OK.match(v) else default
 
 
-def setup_message(model, voice, instruction):
-    return {"setup": {
+PHONE_IDLE_S = float(os.environ.get("GB_LIVE_PHONE_IDLE_S", "45"))   # the phone pings every 15 s
+RESUME_MAX, RESUME_WINDOW_S = 3, 60.0      # Gemini reconnects allowed per minute before giving up
+
+
+def setup_message(model, voice, instruction, resume=False, handle=None):
+    """resume: ask Gemini for a sliding context window (no 2 or 15 minute cap) and resumption
+    handles, so a dropped or recycled connection carries on where it left off."""
+    msg = {"setup": {
         "model": f"models/{model}",
         "generationConfig": {
             "responseModalities": ["AUDIO"],
@@ -223,6 +229,10 @@ def setup_message(model, voice, instruction):
         "outputAudioTranscription": {},
         "systemInstruction": {"parts": [{"text": instruction}]},
         "tools": TOOLS}}
+    if resume:
+        msg["setup"]["contextWindowCompression"] = {"slidingWindow": {}}
+        msg["setup"]["sessionResumption"] = {"handle": handle} if handle else {}
+    return msg
 
 
 CLAUDE_SYSTEM = ("You are Claude, answering a question Mike asked out loud while wearing camera "
@@ -346,6 +356,11 @@ class LiveSession:
         self.tasks = set()
         self._wlock = asyncio.Lock()
         self._gone = False
+        self.instruction = DEFAULT_INSTRUCTION
+        self.resume_ok = True               # models.json live.resume; off after Gemini refuses it
+        self.handle = None                  # newest session resumption handle from Gemini
+        self.resuming = False               # the next setupComplete is a resume, not a new start
+        self.resumes = []                   # monotonic times of recent reconnects
 
     # ------------------------------------------------------------------ phone side
     async def _phone(self, op, payload):
@@ -366,7 +381,7 @@ class LiveSession:
         log(f"phone connected on /live ({self.login or '-'})")
         try:
             while True:
-                op, data = await wsproto.read_frame(self.reader)
+                op, data = await asyncio.wait_for(wsproto.read_frame(self.reader), PHONE_IDLE_S)
                 if op == 0x8:
                     break
                 if op == 0x9:
@@ -375,6 +390,8 @@ class LiveSession:
                     await self.on_text(data)
                 elif op == 0x2:
                     await self.on_binary(data)
+        except asyncio.TimeoutError:
+            log(f"phone silent on /live for {PHONE_IDLE_S:.0f} s; closing it")
         except (asyncio.IncompleteReadError, ConnectionError, ValueError):
             pass
         finally:
@@ -433,24 +450,58 @@ class LiveSession:
         live = live_config()
         self.model = clean_name(msg.get("model"), clean_name(live.get("model"), DEFAULT_MODEL))
         self.voice = clean_name(msg.get("voice"), clean_name(live.get("voice"), DEFAULT_VOICE))
+        self.instruction = live.get("system_instruction") or DEFAULT_INSTRUCTION
+        self.resume_ok = live.get("resume", True) is not False
+        self.handle, self.resuming, self.resumes = None, False, []
+        err = await self.dial(live)
+        if err:
+            await self.tell("error", message=f"Could not reach Gemini Live: {err}")
+
+    async def dial(self, live=None):
+        """Open a Gemini socket and send setup (with the resume handle, when there is one).
+        -> None, or the reason it failed."""
+        live = live if live is not None else live_config()
+        key = ""
         try:
             key = await asyncio.get_running_loop().run_in_executor(None, api_key, live)
             base_url = ws_url(live)
             sep = "&" if "?" in base_url else "?"
-            dial_url = f"{base_url}{sep}key={key}"
-            g = await wsclient.connect(dial_url, headers={"x-goog-api-key": key})
+            g = await wsclient.connect(f"{base_url}{sep}key={key}", headers={"x-goog-api-key": key})
         except (RuntimeError, wsclient.WSError) as e:
-            msg = str(e).replace(key, "[redacted]") if "key" in locals() and key else str(e)
-            log(f"could not reach Gemini Live: {msg}")
-            await self.tell("error", message=f"Could not reach Gemini Live: {msg}")
-            return
+            why = str(e).replace(key, "[redacted]") if key else str(e)
+            log(f"could not reach Gemini Live: {why}")
+            return why
         self.g, self.ready = g, False
         t = asyncio.get_running_loop().create_task(self.pump(g))
         self.tasks.add(t)
         t.add_done_callback(self.tasks.discard)
-        instruction = live.get("system_instruction") or DEFAULT_INSTRUCTION
-        log(f"gemini live connected: model={self.model} voice={self.voice}")
-        await self.to_gemini(setup_message(self.model, self.voice, instruction), force=True)
+        log(f"gemini live connected: model={self.model} voice={self.voice}"
+            + (" (resuming)" if self.handle else ""))
+        await self.to_gemini(setup_message(self.model, self.voice, self.instruction,
+                                           resume=self.resume_ok, handle=self.handle), force=True)
+        return None
+
+    async def reconnect(self, old, why):
+        """Swap in a fresh Gemini socket that carries on the same conversation. -> True if it did."""
+        if self._gone or self.g is not old:
+            return False
+        now = time.monotonic()
+        self.resumes = [t for t in self.resumes if now - t < RESUME_WINDOW_S]
+        if len(self.resumes) >= RESUME_MAX:
+            log(f"gemini live: {RESUME_MAX} reconnects in a minute; giving up ({why})")
+            return False
+        self.resumes.append(now)
+        log(f"gemini live reconnecting ({why})")
+        self.g, self.ready, self.resuming = None, False, True
+        try:
+            await old.close(1000, "")
+        except Exception:
+            pass
+        err = await self.dial()
+        if err:
+            self.resuming = False
+            return False
+        return True
 
     async def stop(self):
         g, self.g, self.ready = self.g, None, False
@@ -462,13 +513,33 @@ class LiveSession:
     async def gemini_lost(self, g, why):
         if self.g is not g:
             return
-        self.g, self.ready = None, False
+        if not self.ready and not self.resuming and self.resume_ok and self.handle is None:
+            # Gemini hung up before setupComplete on a first start: maybe it refuses the
+            # resumption fields. Try once more without them.
+            log(f"gemini live refused setup ({why}); retrying without session resumption")
+            self.resume_ok = False
+            self.g = None
+            try:
+                await g.close(1000, "")
+            except Exception:
+                pass
+            err = await self.dial()
+            if not err:
+                return
+            why = err
+            g = None
+        elif self.handle and await self.reconnect(g, why):
+            return
+        if g is not None and self.g is not g:
+            return
+        self.g, self.ready, self.resuming = None, False, False
         log(f"gemini live ended: {why}")
         await self.tell("error", message=f"Gemini Live ended: {why}")
-        try:
-            await g.close(1000, "")
-        except Exception:
-            pass
+        if g is not None:
+            try:
+                await g.close(1000, "")
+            except Exception:
+                pass
 
     async def pump(self, g):
         """Read Gemini until it hangs up; relay what it says."""
@@ -495,7 +566,15 @@ class LiveSession:
     async def on_gemini(self, msg):
         if "setupComplete" in msg:
             self.ready = True
-            await self.tell("ready", model=self.model, voice=self.voice)
+            if self.resuming:
+                self.resuming = False
+                log("gemini live resumed")
+                await self.tell("resumed")
+            else:
+                await self.tell("ready", model=self.model, voice=self.voice)
+        sru = msg.get("sessionResumptionUpdate")
+        if isinstance(sru, dict) and sru.get("newHandle") and sru.get("resumable", True) is not False:
+            self.handle = str(sru["newHandle"])
         sc = msg.get("serverContent")
         if isinstance(sc, dict):
             for part in ((sc.get("modelTurn") or {}).get("parts") or []):
@@ -521,9 +600,16 @@ class LiveSession:
             t.add_done_callback(self.tasks.discard)
         if "goAway" in msg:
             ga = msg["goAway"]
-            await self.tell("go_away", detail=(ga.get("timeLeft") if isinstance(ga, dict) else None) or "")
+            if self.handle and self.g is not None:
+                # Gemini is about to recycle this connection: move to a new one now, same conversation.
+                t = asyncio.get_running_loop().create_task(self.reconnect(self.g, "go away"))
+                self.tasks.add(t)
+                t.add_done_callback(self.tasks.discard)
+            else:
+                await self.tell("go_away", detail=(ga.get("timeLeft") if isinstance(ga, dict) else None) or "")
 
     async def run_tools(self, calls):
+        g = self.g                           # answers belong to the connection that asked
         responses = []
         for fc in calls:
             if not isinstance(fc, dict):
@@ -539,7 +625,10 @@ class LiveSession:
             await self.tell("tool", name=name, status=status, summary=summary)
             responses.append({"id": fc.get("id"), "name": name, "response": {"result": result}})
         if responses:
-            await self.to_gemini({"toolResponse": {"functionResponses": responses}})
+            if self.g is g:
+                await self.to_gemini({"toolResponse": {"functionResponses": responses}})
+            else:
+                log(f"dropped {len(responses)} tool answer(s): the Gemini connection changed")
 
     # ------------------------------------------------------------------ end
     async def shutdown(self):
