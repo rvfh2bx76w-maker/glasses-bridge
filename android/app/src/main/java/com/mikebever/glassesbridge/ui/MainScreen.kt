@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +38,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -151,6 +155,7 @@ fun MainScreen(s: UiState, items: List<SetupItem>, home: HomeInputs, actions: Ui
       }
       val live: @Composable ColumnScope.() -> Unit = {
         LiveTile(s, views.getValue(Tile.LIVE), flash == Tile.LIVE) { onTap(Tile.LIVE) }
+        AskPanel(s, actions)
       }
       val tiles: @Composable ColumnScope.() -> Unit = {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -467,6 +472,56 @@ fun InfoCard(title: String, body: String) {
       Text(title, fontWeight = FontWeight.SemiBold)
       Spacer(Modifier.height(4.dp))
       Text(body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+  }
+}
+
+/** Ask any AI: pick who answers, the wake word switch, and the last question and answer. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AskPanel(s: UiState, actions: UiActions) {
+  val a = s.assist
+  if (a.choices.isEmpty() && a.wake == "off" && a.answer.isEmpty()) return
+  Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(16.dp)) {
+    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Text("Ask any AI", fontWeight = FontWeight.SemiBold)
+      if (a.choices.isNotEmpty()) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          for (c in a.choices) {
+            FilterChip(selected = c.name == a.current, onClick = { actions.cmd("ai:${c.name}") }, label = { Text(c.say.replaceFirstChar { it.uppercase() }) })
+          }
+        }
+      }
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        val on = a.wake != "off"
+        Column(Modifier.weight(1f)) {
+          Text("Wake word", fontSize = 15.sp)
+          Text(
+              when {
+                a.wake == "listening" && a.phrase.isNotEmpty() -> "Say \"${a.phrase}\", then your question. Uses the phone's own mic."
+                a.wake == "listening" -> "Listening on the phone's own mic."
+                a.wake == "off" -> "Off. You can still say \"ask Claude ...\" to the glasses."
+                else -> a.wake.replaceFirstChar { it.uppercase() } + "."
+              },
+              fontSize = 12.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        Switch(checked = on, onCheckedChange = { actions.cmd(if (it) "wake:on" else "wake:off") })
+      }
+      if (a.busy.isNotEmpty()) Text(a.busy, color = Sky, fontSize = 13.sp)
+      if (a.heard.isNotEmpty()) {
+        Row {
+          Text("You", color = Sky, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(56.dp))
+          Text(a.heard, fontSize = 15.sp)
+        }
+      }
+      if (a.answer.isNotEmpty()) {
+        Row {
+          Text(a.who.ifEmpty { "AI" }, color = Good, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(56.dp))
+          SelectionContainer { Text(a.answer, fontSize = 15.sp) }
+        }
+      }
     }
   }
 }

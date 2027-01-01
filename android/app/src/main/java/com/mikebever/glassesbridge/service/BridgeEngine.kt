@@ -23,6 +23,14 @@ import com.mikebever.glassesbridge.MainActivity
 import com.mikebever.glassesbridge.R
 import com.mikebever.glassesbridge.audio.LiveAudio
 import com.mikebever.glassesbridge.audio.Speaker
+import com.mikebever.glassesbridge.core.AiChoice
+import com.mikebever.glassesbridge.core.Assist
+import com.mikebever.glassesbridge.core.AssistReply
+import com.mikebever.glassesbridge.core.Wav
+import com.mikebever.glassesbridge.wake.TfliteNets
+import com.mikebever.glassesbridge.wake.WakeWordListener
+import java.io.File
+import java.security.MessageDigest
 import com.mikebever.glassesbridge.core.Envelope
 import com.mikebever.glassesbridge.core.HevcPacker
 import com.mikebever.glassesbridge.core.LiveEvent
@@ -50,7 +58,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -138,12 +149,25 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       }
     }
     watchNetwork()
+    scope.launch {
+      // Who answers, and the wake-word models: fetched from EVO-X1 once it answers, then kept up.
+      while (isActive) {
+        if (control.up) {
+          withContext(Dispatchers.IO) { refreshAssist() }
+          updateWake()
+          delay(if (wakeNets != null || !prefs.wakeWord) 10 * 60_000L else 60_000L)
+        } else {
+          delay(5_000)
+        }
+      }
+    }
   }
 
   fun shutdown() {
     if (!started) return
     started = false
     stopLive(say = false, now = true)
+    stopWake()
     readJob?.cancel()
     glasses.stop()
     control.stop()
@@ -360,6 +384,21 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
   }
 
   private fun sendCmd(name: String) {
+    when {
+      name.startsWith("ai:") -> {
+        scope.launch { useAi(name.removePrefix("ai:")) }
+        return
+      }
+      name == "wake:on" || name == "wake:off" -> {
+        prefs.wakeWord = name == "wake:on"
+        if (!prefs.wakeWord) stopWake()
+        scope.launch {
+          if (prefs.wakeWord && wakeNets == null) withContext(Dispatchers.IO) { refreshAssist() }
+          updateWake()
+        }
+        return
+      }
+    }
     if (!control.up) {
       problem("Not connected to EVO-X1.")
       return
@@ -444,6 +483,10 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
         LocalCommand.STOP_LIVE -> return
         null -> Unit
       }
+    }
+    if (isFinal && listenMode == "off" && Assist.addressed(text, assistChoices)) {
+      scope.launch { assistTurn(text = text) }
+      return
     }
     if (listenMode == "off") return
     sendSpeech(text, isFinal, "glasses")
@@ -608,6 +651,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
           speak = true, short = "Open Glasses Bridge on the phone to start Live.")
       return
     }
+    stopWake() // Live's own mic takes over
     liveWanted = true
     liveReady = false
     liveRestarts.clear()
@@ -675,7 +719,10 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       scope.launch {
         // Hand the glasses mic back to voice commands once the headset link is released.
         withContext(Dispatchers.IO) { audio?.stop() }
-        if (!liveWanted) glasses.resumeSpeech()
+        if (!liveWanted) {
+          glasses.resumeSpeech()
+          updateWake()
+        }
       }
     }
     routeLostJob?.cancel()
@@ -809,6 +856,201 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     scope.launch {
       delay(1_500L * liveRestarts.size)
       if (liveWanted) live?.sendText(LiveProtocol.startMessage())
+    }
+  }
+
+  // ------------------------------------------------------------------ any AI + wake word
+
+  @Volatile private var assistChoices: List<AiChoice> = emptyList()
+  private var wake: WakeWordListener? = null
+  private var wakeNets: Triple<File, File, File>? = null
+  private var wakeThreshold = 0.5f
+  private var assistJob: Job? = null
+  private val jsonType = "application/json".toMediaType()
+
+  private fun get(path: String): String? {
+    val b = Request.Builder().url(ServerUrl.https(prefs.serverUrl, path))
+    prefs.authHeaders().forEach { (k, v) -> b.header(k, v) }
+    return try {
+      client.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+    } catch (e: Exception) {
+      Log.w(tag, "GET $path: $e")
+      null
+    }
+  }
+
+  private fun getBytes(path: String): ByteArray? {
+    val b = Request.Builder().url(ServerUrl.https(prefs.serverUrl, path))
+    prefs.authHeaders().forEach { (k, v) -> b.header(k, v) }
+    return try {
+      client.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null }
+    } catch (e: Exception) {
+      Log.w(tag, "GET $path: $e")
+      null
+    }
+  }
+
+  private fun post(path: String, json: String): String? {
+    val b = Request.Builder().url(ServerUrl.https(prefs.serverUrl, path)).post(json.toRequestBody(jsonType))
+    prefs.authHeaders().forEach { (k, v) -> b.header(k, v) }
+    return try {
+      client.newCall(b.build()).execute().use { r -> r.body?.string() }
+    } catch (e: Exception) {
+      Log.w(tag, "POST $path: $e")
+      null
+    }
+  }
+
+  /** Who answers, and the wake-word model files (downloaded once, checked by hash). Runs off the main thread. */
+  private fun refreshAssist() {
+    get("/assistant.json")?.let { body ->
+      val (cur, list) = Assist.parseChoices(body)
+      assistChoices = list
+      Bridge.update { it.copy(assist = it.assist.copy(current = cur, choices = list)) }
+    }
+    if (!prefs.wakeWord) return
+    val info = get("/wakeword.json")?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+    val phrase = info.optString("phrase", "")
+    if (!info.optBoolean("ready", false)) {
+      Bridge.update { it.copy(assist = it.assist.copy(phrase = phrase, wake = info.optString("why", "Wake word models aren't on EVO-X1 yet."))) }
+      return
+    }
+    val dir = File(ctx.filesDir, "wakeword").apply { mkdirs() }
+    val files = info.optJSONArray("files") ?: return
+    val local = HashMap<String, File>()
+    for (i in 0 until files.length()) {
+      val f = files.optJSONObject(i) ?: continue
+      val name = f.optString("name")
+      if (!Regex("[A-Za-z0-9._-]+\\.tflite").matches(name)) return
+      val file = File(dir, name)
+      if (!file.exists() || sha256(file.readBytes()) != f.optString("sha256")) {
+        val bytes = getBytes("/wakeword/$name") ?: return
+        if (sha256(bytes) != f.optString("sha256")) return
+        file.writeBytes(bytes)
+      }
+      local[name] = file
+    }
+    val feats = info.optJSONArray("features")
+    val mel = feats?.optString(0)?.let { local[it] } ?: return
+    val emb = feats?.optString(1)?.let { local[it] } ?: return
+    val model = local[info.optString("model")] ?: return
+    wakeThreshold = info.optDouble("threshold", 0.5).toFloat()
+    val changed = wakeNets != Triple(mel, emb, model)
+    wakeNets = Triple(mel, emb, model)
+    Bridge.update { it.copy(assist = it.assist.copy(phrase = phrase)) }
+    if (changed) stopWake() // a new model: listen with it
+  }
+
+  private fun sha256(b: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
+
+  /** Starts or stops the wake-word listener to match the setting and what else has the mic. */
+  @Synchronized
+  private fun updateWake() {
+    val nets = wakeNets
+    val why =
+        when {
+          !prefs.wakeWord -> "off"
+          liveWanted -> "paused for Live"
+          !micGranted() -> "needs the microphone permission"
+          nets == null -> "waiting for EVO-X1"
+          !ensureMicType() -> "open the app once to turn it on"
+          else -> null
+        }
+    if (why != null) {
+      if (why != "paused for Live") stopWake()
+      Bridge.update { it.copy(assist = it.assist.copy(wake = why)) }
+      return
+    }
+    if (wake?.listening == true) return
+    val n =
+        try {
+          TfliteNets(nets!!.first, nets.second, nets.third)
+        } catch (e: Exception) {
+          Log.w(tag, "wake models: $e")
+          Bridge.update { it.copy(assist = it.assist.copy(wake = "the wake word model didn't load")) }
+          return
+        }
+    val w =
+        WakeWordListener(
+            ctx,
+            n,
+            wakeThreshold,
+            allowed = { !liveWanted && !speaker.busy() && assistJob?.isActive != true },
+            onWake = { scope.launch { onWakeWord() } },
+            onQuestion = { pcm -> scope.launch { onQuestion(pcm) } },
+            onFailed = { why2 -> scope.launch { problem(why2); stopWake(); Bridge.update { it.copy(assist = it.assist.copy(wake = "stopped")) } } },
+        )
+    if (w.start()) {
+      wake = w
+      Bridge.update { it.copy(assist = it.assist.copy(wake = "listening")) }
+    } else {
+      n.close()
+      Bridge.update { it.copy(assist = it.assist.copy(wake = "the phone mic is busy")) }
+    }
+  }
+
+  private fun stopWake() {
+    val w = wake ?: return
+    wake = null
+    w.stop()
+    if (Bridge.state.value.assist.wake == "listening") Bridge.update { it.copy(assist = it.assist.copy(wake = "off")) }
+  }
+
+  private fun onWakeWord() {
+    speaker.chime("listen")
+    Bridge.update { it.copy(assist = it.assist.copy(busy = "Listening...", heard = "", answer = "")) }
+  }
+
+  private fun onQuestion(pcm: ShortArray?) {
+    if (pcm == null) {
+      Bridge.update { it.copy(assist = it.assist.copy(busy = "")) }
+      speaker.chime("end")
+      return
+    }
+    assistTurn(wav = Wav.of(pcm))
+  }
+
+  /** One question to whichever AI answers: words heard by the glasses, or a clip from the phone mic. */
+  private fun assistTurn(text: String? = null, wav: ByteArray? = null) {
+    if (assistJob?.isActive == true) return
+    assistJob =
+        scope.launch {
+          Bridge.update { it.copy(assist = it.assist.copy(busy = "Thinking...")) }
+          var reply = withContext(Dispatchers.IO) { post("/assistant/turn", Assist.turnBody(text, wav)) }
+              ?.let { Assist.parseReply(it) } ?: AssistReply(error = "I couldn't reach EVO-X1.")
+          if (reply.needPhoto) {
+            Bridge.update { it.copy(assist = it.assist.copy(busy = "Taking a look...", heard = reply.heard)) }
+            val jpeg = glasses.capturePhotoJpeg()
+            reply =
+                if (jpeg == null) {
+                  AssistReply(heard = reply.heard, error = "I couldn't get a picture from the glasses.")
+                } else {
+                  withContext(Dispatchers.IO) { post("/assistant/turn", Assist.turnBody(reply.heard, null, jpeg)) }
+                      ?.let { Assist.parseReply(it) } ?: AssistReply(heard = reply.heard, error = "I couldn't reach EVO-X1.")
+                }
+          }
+          val line = reply.answer.ifBlank { reply.error }
+          if (line.isNotBlank()) speaker.say(line)
+          Bridge.update {
+            it.copy(
+                assist =
+                    it.assist.copy(
+                        busy = "",
+                        heard = reply.heard,
+                        answer = line,
+                        who = reply.say.ifBlank { reply.who },
+                        current = if (reply.switched) reply.who else it.assist.current,
+                    ))
+          }
+        }
+  }
+
+  private suspend fun useAi(name: String) {
+    val body = withContext(Dispatchers.IO) { post("/assistant/use", JSONObject().put("name", name).toString()) } ?: return
+    val (cur, list) = Assist.parseChoices(body)
+    if (cur.isNotEmpty()) {
+      assistChoices = list.ifEmpty { assistChoices }
+      Bridge.update { it.copy(assist = it.assist.copy(current = cur)) }
     }
   }
 

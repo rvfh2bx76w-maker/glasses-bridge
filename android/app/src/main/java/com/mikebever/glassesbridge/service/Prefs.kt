@@ -20,6 +20,11 @@ class Prefs(context: Context) {
     get() = sp.getBoolean("handsFree", true)
     set(v) = sp.edit().putBoolean("handsFree", v).apply()
 
+  /** Listen for the wake word on the phone's own mic (audio stays on the phone until it's heard). */
+  var wakeWord: Boolean
+    get() = sp.getBoolean("wakeWord", true)
+    set(v) = sp.edit().putBoolean("wakeWord", v).apply()
+
   /** Started by Mike and not stopped: start again after the phone restarts. */
   var runAtBoot: Boolean
     get() = sp.getBoolean("runAtBoot", false)

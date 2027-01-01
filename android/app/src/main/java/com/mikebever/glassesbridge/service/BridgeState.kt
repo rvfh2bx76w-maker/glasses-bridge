@@ -75,6 +75,19 @@ data class ModuleUi(
     val starting: String = "",
 )
 
+/** Ask any AI: who answers, the wake word, and the last question and answer. */
+data class AssistUi(
+    val current: String = "",
+    val choices: List<com.mikebever.glassesbridge.core.AiChoice> = emptyList(),
+    /** "listening", "off", "waiting", or a reason it can't listen. */
+    val wake: String = "off",
+    val phrase: String = "",
+    val busy: String = "",
+    val heard: String = "",
+    val answer: String = "",
+    val who: String = "",
+)
+
 data class ServerUi(
     val reach: ServerReach = ServerReach.UNKNOWN,
     val detail: String = "",
@@ -91,6 +104,7 @@ data class UiState(
     val live: LiveUi = LiveUi(),
     val read: ReadUi = ReadUi(),
     val module: ModuleUi = ModuleUi(),
+    val assist: AssistUi = AssistUi(),
     val modules: Map<String, String> = emptyMap(),
     val listen: String = "off",
     val error: String = "",
