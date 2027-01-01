@@ -2,7 +2,7 @@
 real bridge service in a child process, with a fake iPhone on /live. No network, no real key."""
 import asyncio, base64, json, os, struct
 import pytest
-import wsclient, wsproto
+import gemini_live, wsclient, wsproto
 from testkit import Link, Service, Stub, http_get
 
 LOGIN = Service.LOGIN
@@ -168,7 +168,7 @@ def test_live_end_to_end(stub, tmp_path):
             assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
             assert "Mike" in setup["systemInstruction"]["parts"][0]["text"]
             names = {f["name"] for f in setup["tools"][0]["functionDeclarations"]}
-            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_hermes"}
+            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_hermes", "ask_claude"}
             ready = await phone.get("ready")
             assert ready["model"] == "gemini-4-live" and ready["voice"] == "Aoede"
             assert mock.headers.get("x-goog-api-key") == KEY
@@ -663,3 +663,39 @@ def test_ask_agy_unreachable(monkeypatch):
     res, summary = gemini_live.call_helios_voice("antigravity", "hello", timeout=2)
     assert "error" in res and "Antigravity" in res["error"]
     assert summary == "Antigravity unreachable"
+
+
+def test_ask_claude_sends_fresh_frame(monkeypatch):
+    seen = {}
+
+    def fake_run(module, job, msgs, **kw):
+        seen["module"], seen["job"], seen["msgs"] = module, job, msgs
+        return "It's a Phillips screw.", {"provider": "openrouter", "model": "m"}
+
+    monkeypatch.setattr(gemini_live.router, "run", fake_run)
+    res, summary = gemini_live.call_claude("What screw is this?", b"\xff\xd8jpeg")
+    assert res == {"answer": "It's a Phillips screw.", "saw_frame": True}
+    assert (seen["module"], seen["job"]) == ("live", "ask_claude")
+    parts = seen["msgs"][1]["content"]
+    assert parts[0]["type"] == "image_url" and parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert parts[1] == {"type": "text", "text": "What screw is this?"}
+
+
+def test_ask_claude_errors_are_plain(monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(gemini_live.router, "run", boom)
+    res, _ = gemini_live.call_claude("hi", None)
+    assert res == {"error": "Claude didn't answer just now."}
+    res, _ = gemini_live.call_claude("   ", None)
+    assert "error" in res
+
+
+def test_frame_goes_stale():
+    lb = gemini_live.LiveBridge(bridge=None)
+    assert lb.fresh_frame() is None
+    lb.note_frame(b"x")
+    assert lb.fresh_frame() == b"x"
+    lb.last_jpeg_at -= gemini_live.FRAME_MAX_AGE_S + 1
+    assert lb.fresh_frame() is None

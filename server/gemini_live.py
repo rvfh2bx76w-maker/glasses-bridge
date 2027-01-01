@@ -2,7 +2,7 @@
 
 The phone sends microphone audio (and live camera frames); this module relays them to Gemini Live and
 sends Gemini's spoken answer back. Gemini can also call five tools, which run here on EVO-X1:
-start_module, read_screen, get_status, ask_agy, ask_hermes.
+start_module, read_screen, get_status, ask_agy, ask_hermes, ask_claude.
 
 iPhone -> EVO-X1 (wss://HOST/live)
   binary  0x01 + PCM16 16 kHz mono LE         microphone
@@ -19,7 +19,7 @@ Standard library only (wsclient.py dials out; wsproto.py is the server side). Th
 from env GEMINI_API_KEY, else the estate vault (models.json provider "gemini", key_secret). It is
 sent in the x-goog-api-key header and never logged.
 """
-import asyncio, base64, json, os, re, ssl, urllib.error, urllib.request
+import asyncio, base64, json, os, re, ssl, time, urllib.error, urllib.request
 
 import logutil, wsproto, wsclient, router
 
@@ -35,8 +35,9 @@ DEFAULT_INSTRUCTION = (
     "no markdown. You can start the glasses modules list-it, list-a-pile, make-a-part and concierge "
     "with start_module, read text on a screen with read_screen, check current glasses state and "
     "recent jobs with get_status, and talk to or dispatch work to Antigravity (ask_agy) or Hermes "
-    "(ask_hermes) on Mike's Helios workstation over Tailscale. When you relay an answer from "
-    "ask_agy or ask_hermes, summarize it naturally in your own voice. If you are unsure what he "
+    "(ask_hermes) on Mike's Helios workstation over Tailscale, or ask Claude about what he sees "
+    "(ask_claude). When you relay an answer from "
+    "ask_agy, ask_hermes or ask_claude, summarize it naturally in your own voice. If you are unsure what he "
     "wants, ask one short question.")
 MODULES = ("list-it", "list-a-pile", "make-a-part", "concierge")
 NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -63,6 +64,16 @@ TOOLS = [{"functionDeclarations": [
                         "new_chat": {"type": "BOOLEAN", "description": "Start a new Antigravity chat thread first."}
                     },
                     "required": ["prompt"]}},
+    {"name": "ask_claude",
+     "description": "Ask Claude (Anthropic) a question about what Mike is looking at right now. "
+                    "The latest glasses camera frame is sent with the question. Use it when Mike "
+                    "asks for Claude, or for a careful second opinion on something in view. Takes "
+                    "a few seconds; say you're asking Claude first.",
+     "parameters": {"type": "OBJECT",
+                    "properties": {
+                        "question": {"type": "STRING", "description": "Mike's question, in his words."}
+                    },
+                    "required": ["question"]}},
     {"name": "ask_hermes",
      "description": "Send a message or task to Hermes on Mike's Helios workstation over Tailscale "
                     "and return its reply so you can speak it naturally.",
@@ -214,12 +225,51 @@ def setup_message(model, voice, instruction):
         "tools": TOOLS}}
 
 
+CLAUDE_SYSTEM = ("You are Claude, answering a question Mike asked out loud while wearing camera "
+                 "glasses. The image is what his glasses see right now. Answer in two or three "
+                 "short spoken sentences, plain words, no lists or markdown. If the image doesn't "
+                 "show enough to answer, say what you can see and what you'd need.")
+FRAME_MAX_AGE_S = 20
+
+
+def call_claude(question, jpeg):
+    """-> (result dict, summary). Models come from models.json live/ask_claude, tried in order."""
+    question = (question or "").strip()
+    if not question:
+        return {"error": "No question was given."}, "no question"
+    content = [{"type": "text", "text": question}]
+    if jpeg:
+        content.insert(0, {"type": "image_url", "image_url": {
+            "url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}})
+    msgs = [{"role": "system", "content": CLAUDE_SYSTEM}, {"role": "user", "content": content}]
+    try:
+        text, target = router.run("live", "ask_claude", msgs, max_tokens=400, timeout=40)
+    except Exception as e:
+        log(f"ask_claude failed: {type(e).__name__}")
+        return {"error": "Claude didn't answer just now."}, "Claude unavailable"
+    text = (text or "").strip()
+    if not text:
+        return {"error": "Claude returned no answer."}, "no answer"
+    log(f"ask_claude answered via {target.get('provider')} {target.get('model')} "
+        f"({'with' if jpeg else 'without'} a frame)")
+    return {"answer": text[:1500], "saw_frame": bool(jpeg)}, "Claude answered"
+
+
 class LiveBridge:
     """Owns the /live sessions for one Bridge."""
 
     def __init__(self, bridge):
         self.bridge = bridge
         self.sessions = set()
+        self.last_jpeg, self.last_jpeg_at = None, 0.0   # newest camera still, for ask_claude
+
+    def note_frame(self, jpeg):
+        self.last_jpeg, self.last_jpeg_at = jpeg, time.monotonic()
+
+    def fresh_frame(self):
+        if self.last_jpeg and time.monotonic() - self.last_jpeg_at <= FRAME_MAX_AGE_S:
+            return self.last_jpeg
+        return None
 
     @property
     def count(self):
@@ -273,6 +323,10 @@ class LiveBridge:
             new_chat = bool(args.get("new_chat"))
             return await asyncio.get_running_loop().run_in_executor(
                 None, call_helios_voice, "antigravity", prompt, "", new_chat)
+        if name == "ask_claude":
+            question = str(args.get("question") or args.get("prompt") or "").strip()
+            return await asyncio.get_running_loop().run_in_executor(
+                None, call_claude, question, self.fresh_frame())
         if name == "ask_hermes":
             prompt = str(args.get("prompt") or "").strip()
             profile = str(args.get("profile") or "").strip()
@@ -353,6 +407,7 @@ class LiveSession:
             key = "audio"
         elif kind == 0x02:
             media, key = {"video": {"mimeType": "image/jpeg"}}, "video"
+            self.live.note_frame(body)
         else:
             return
         media[key]["data"] = base64.b64encode(body).decode()

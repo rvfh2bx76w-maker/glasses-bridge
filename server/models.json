@@ -17,6 +17,9 @@
     "make-a-part": {
       "intent": [{"provider": "estate", "model": "route:quick_tasks"}]
     },
+    "live": {
+      "ask_claude": [{"provider": "openrouter", "model": "anthropic/claude-sonnet-4.5"}]
+    },
     "screenread": {
       "read": [{"provider": "estate", "model": "route:vision"},
                {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.5"}]
