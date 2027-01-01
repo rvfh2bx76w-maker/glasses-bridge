@@ -89,6 +89,7 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
 
   /** reason -> expiry (epoch ms), Long.MAX_VALUE = until released. */
   private val demand = HashMap<String, Long>()
+  private var quietFailures = 0
   private var demandTicker: Job? = null
 
   val speechAvailable: Boolean
@@ -163,7 +164,12 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
             onFailure = { error, _ ->
               Log.w(tag, "createSession: ${error.description}")
               Bridge.glasses { it.copy(session = "off") }
-              if (!quiet(error)) listener.onProblem(sessionWords(error), speak = false)
+              if (!quiet(error)) {
+                listener.onProblem(sessionWords(error), speak = false)
+              } else if (error != DeviceSessionError.DWA_OUT_OF_STU_RANGE && ++quietFailures == 3) {
+                // Quiet once or twice (glasses folded, asleep); more often usually means Meta AI isn't running.
+                listener.onProblem("The glasses aren't reaching this app. Open the Meta AI app and check the glasses are connected.", speak = false)
+              }
               scheduleSessionRetry()
             },
         )
@@ -177,6 +183,7 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
             when (st) {
               DeviceSessionState.STARTED -> {
                 sessionBackoff.reset()
+                quietFailures = 0
                 attachIdleCapabilities(s)
                 if (videoWanted) startCamera()
               }
@@ -371,7 +378,7 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
         else -> {
           Bridge.glasses { it.copy(camera = Tri.NO) }
           listener.onProblem("Glasses camera isn't allowed yet. Open Setup and tap Allow.", speak = true)
-          synchronized(demand) { demand.clear() }
+          synchronized(demand) { demand.clear() } // no reason can be met without the permission
           return@launch
         }
       }
@@ -431,7 +438,9 @@ class GlassesController(private val scope: CoroutineScope, private val listener:
           if (stuckRetries >= 2) {
             stuckRetries = 0
             listener.onProblem("Glasses video didn't start. Fold and unfold the glasses, then try again.", speak = true)
-            synchronized(demand) { demand.clear() }
+            // Drop one-off asks (a photo, a screen read) but keep Live's: the restarted session
+            // starts the camera again for it, so Live doesn't go blind for the rest of the call.
+            synchronized(demand) { demand.keys.retainAll(setOf("live")) }
             restartSession()
           } else {
             delay(800)

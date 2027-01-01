@@ -17,8 +17,8 @@ android {
     minSdk = 29
     // Same as Meta's CameraAccess sample for DAT 1.2.0: compile against 37, target 36.
     targetSdk = 36
-    versionCode = 2
-    versionName = "1.0.1"
+    versionCode = 3
+    versionName = "1.0.2"
 
     // Developer Mode: attestation is off, so both values are 0 (Meta's AGENTS.md).
     manifestPlaceholders["mwdat_application_id"] = "0"

@@ -130,7 +130,10 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     scope.launch {
       while (isActive) {
         delay(1_000)
-        holdLocks(glasses.videoWanted || liveWanted)
+        // Keep the CPU (and so the server link's pings) awake while anything is going on: video,
+        // Live, or a module that is waiting on an answer. Otherwise EVO-X1 drops the link after 45 s.
+        holdLocks(glasses.videoWanted || liveWanted || listenMode != "off" ||
+            Bridge.state.value.module.phase != "idle")
         if (liveWanted) Bridge.update { it.copy(live = it.live.copy(speaking = liveAudio?.playing == true)) }
       }
     }
@@ -404,6 +407,11 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       scope.launch { stopLive() }
       return
     }
+    if (liveWanted && event is InputEvent.Capture && event.pressType == CapturePressType.SHORT_PRESS) {
+      // During Live a tap hushes Gemini; it must not wake the conductor, which would talk over it.
+      liveAudio?.flushPlayback()
+      return
+    }
     val p = JSONObject()
     when (event) {
       is InputEvent.Capture ->
@@ -460,7 +468,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     val data = ByteArray(buf.remaining())
     buf.get(data)
     val pts = frame.presentationTimeUs
-    if (media.up) {
+    if (media.up) synchronized(packer) {
       if (media.queued() > MAX_VIDEO_BACKLOG) packer.resync()
       val packed = packer.pack(data, pts)
       for (f in packed.frames) {
@@ -479,7 +487,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
 
   override fun onVideoStopped() {
     keyframeSent.value = false
-    packer.reset()
+    synchronized(packer) { packer.reset() } // frames are packed on another thread
   }
 
   private fun ensureStats() {
@@ -594,6 +602,12 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       problem("Live needs the microphone permission. Open Setup and tap Allow.")
       return
     }
+    if (!ensureMicType()) {
+      // Android records silence for a service started in the background without the mic type.
+      problem("Open Glasses Bridge once to start Live. Android blocks the mic until you do.",
+          speak = true, short = "Open Glasses Bridge on the phone to start Live.")
+      return
+    }
     liveWanted = true
     liveReady = false
     liveRestarts.clear()
@@ -603,7 +617,15 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
 
     glasses.pauseSpeech()
     speaker.commMode = true
-    val audio = LiveAudio(ctx, onMic = { pcm -> if (liveReady) live?.sendBinary(LiveProtocol.mic(pcm)) }, micAllowed = { !speaker.busy() })
+    val audio =
+        LiveAudio(
+            ctx,
+            onMic = { pcm -> if (liveReady) live?.sendBinary(LiveProtocol.mic(pcm)) },
+            // Never send our own voice (phone prompts or Gemini's answer) back as if Mike said it.
+            micAllowed = { !speaker.busy() && liveAudio?.playing != true },
+            onRouteChange = { r -> scope.launch { liveRouteChanged(r) } },
+            onMicFailed = { why -> scope.launch { problem(why, speak = true, short = "Live lost the mic.") } },
+        )
     liveAudio = audio
     scope.launch {
       val route = audio.start()
@@ -656,11 +678,39 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
         if (!liveWanted) glasses.resumeSpeech()
       }
     }
+    routeLostJob?.cancel()
+    routeLostJob = null
     transcript.closeOpen()
     Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.OFF, speaking = false, note = "")) }
     onLiveChanged?.invoke(false)
     if (say) speaker.chime("end")
   }
+
+  private var routeLostJob: Job? = null
+
+  /** The glasses' headset audio left (taken off, asleep, out of range) or came back during Live. */
+  private fun liveRouteChanged(route: LiveAudio.Route) {
+    if (!liveWanted) return
+    routeLostJob?.cancel()
+    if (route == LiveAudio.Route.GLASSES) {
+      Bridge.update { it.copy(live = it.live.copy(route = "Glasses", note = "")) }
+      return
+    }
+    Bridge.update {
+      it.copy(live = it.live.copy(route = "Phone", note = "Glasses audio went away. Live ends in 30 s unless they come back."))
+    }
+    routeLostJob =
+        scope.launch {
+          delay(30_000)
+          if (liveWanted && liveAudio != null && Bridge.state.value.live.route == "Phone") {
+            problem("Live ended because the glasses audio went away.", speak = false)
+            stopLive()
+          }
+        }
+  }
+
+  /** Returns true when the service may record (set by the service; true when unknown). */
+  var ensureMicType: () -> Boolean = { true }
 
   /** The service updates its notification (and microphone type) when Live starts or stops. */
   var onLiveChanged: ((Boolean) -> Unit)? = null
@@ -724,6 +774,11 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
         liveReady = false
         Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.RECONNECTING, note = ev.message)) }
         restartGemini(ev.message)
+      }
+      LiveEvent.Resumed -> {
+        // EVO-X1 moved to a fresh Gemini connection; the conversation carried on.
+        liveReady = true
+        Bridge.update { it.copy(live = it.live.copy(phase = LivePhase.READY, note = "")) }
       }
       is LiveEvent.GoAway -> Bridge.update { it.copy(live = it.live.copy(note = "Gemini is ending this session; reconnecting.")) }
       LiveEvent.Stopped -> {

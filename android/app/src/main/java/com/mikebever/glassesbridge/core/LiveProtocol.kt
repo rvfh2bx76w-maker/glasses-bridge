@@ -20,6 +20,9 @@ sealed class LiveEvent {
 
   data object Stopped : LiveEvent()
 
+  /** EVO-X1 reconnected to Gemini and the conversation carried on (server 0.6.3+). */
+  data object Resumed : LiveEvent()
+
   data class Unknown(val type: String) : LiveEvent()
 }
 
@@ -62,6 +65,7 @@ object LiveProtocol {
       "error" -> LiveEvent.Error(o.optString("message", "Something went wrong."))
       "go_away" -> LiveEvent.GoAway(o.opt("detail")?.toString() ?: "")
       "stopped" -> LiveEvent.Stopped
+      "resumed" -> LiveEvent.Resumed
       "" -> null
       else -> LiveEvent.Unknown(t)
     }

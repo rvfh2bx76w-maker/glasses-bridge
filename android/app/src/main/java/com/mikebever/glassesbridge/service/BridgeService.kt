@@ -41,6 +41,8 @@ class BridgeService : Service() {
     goForeground("Starting...")
     val e = BridgeEngine(this, scope)
     e.onLiveChanged = { refreshNotification(e.summary(Bridge.state.value)) }
+    e.ensureMicType = { ensureMicType() }
+    Prefs(this).runAtBoot = true
     engine = e
     e.start()
     scope.launch {
@@ -56,6 +58,7 @@ class BridgeService : Service() {
     }
     when (val action = intent?.action) {
       ACTION_STOP -> {
+        Prefs(this).runAtBoot = false // Mike stopped it: don't bring it back after a restart
         stopSelfCleanly()
         return START_NOT_STICKY
       }
@@ -77,6 +80,14 @@ class BridgeService : Service() {
     engine = null
     scope.cancel()
     super.onDestroy()
+  }
+
+  /** True when the service can record now, upgrading the foreground type if Android allows it. */
+  private fun ensureMicType(): Boolean {
+    if (!micGranted()) return false
+    if (lastTypes != -1 && (lastTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0) return true
+    goForeground(engine?.summary(Bridge.state.value) ?: "Live")
+    return lastTypes != -1 && (lastTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
   }
 
   private fun micGranted() =
