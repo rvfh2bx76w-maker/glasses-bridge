@@ -201,5 +201,15 @@
         }
       ]
     }
+  },
+  "wakeword": {
+    "_doc": "Wake word on the phone's own mic (openWakeWord models, served to the phone from data/wakeword/). The hey_jarvis model is openWakeWord's pre-trained one (CC BY-NC-SA, personal use); swap in our own phrase model by changing model and phrase.",
+    "model": "hey_jarvis_v0.1.tflite",
+    "phrase": "Hey Jarvis",
+    "threshold": 0.5,
+    "features": [
+      "melspectrogram.tflite",
+      "embedding_model.tflite"
+    ]
   }
 }

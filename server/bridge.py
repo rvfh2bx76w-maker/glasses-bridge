@@ -10,19 +10,20 @@
   GET  /desk/state.json, POST /desk/cmd   the SPG Glasses tab (desk.py)
   GET  /manifest.webmanifest, /static/*.png   home-screen web app (anyone; no data in them)
   GET  /assistant.json, POST /assistant/turn, /assistant/use   any-AI answers (assistant.py)
+  GET  /wakeword.json, /wakeword/<model>.tflite   wake-word models for the phone (data/wakeword)
 
 Listens on 127.0.0.1:8796 (config.json). `tailscale serve` publishes that port on the
 tailnet and adds the caller's Tailscale login, which must be in allowed_logins.
 Standard library plus numpy/Pillow (Read screen only). Start: pythonw bridge.py
 """
-import asyncio, base64, json, os, shutil, sys, time
+import asyncio, base64, hashlib, json, os, re, shutil, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live, assistant  # noqa: E402
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 CONFIG = receiver.CONFIG
 HOST = os.environ.get("GB_HOST", CONFIG.get("host", "127.0.0.1"))
 PORT = int(os.environ.get("GB_PORT", CONFIG.get("port", 8796)))
@@ -85,6 +86,38 @@ async def read_body(reader, headers, limit):
     if n <= 0:
         return b""
     return await asyncio.wait_for(reader.readexactly(n), 10)
+
+
+def wakeword_config():
+    try:
+        import router
+        return router.config().get("wakeword") or {}
+    except Exception:
+        return {}
+
+
+def wakeword_file(name):
+    """A wake-word model the phone may download: listed in models.json and present in data/wakeword."""
+    cfg = wakeword_config()
+    allowed = set(cfg.get("features") or []) | {cfg.get("model")}
+    if name not in allowed or not re.fullmatch(r"[A-Za-z0-9._-]+\.tflite", name or ""):
+        return None
+    f = DATA / "wakeword" / name
+    return f if f.is_file() else None
+
+
+def wakeword_info():
+    """What the phone needs to listen for the wake word: the phrase, threshold and model files (with hashes)."""
+    cfg = wakeword_config()
+    files = []
+    for name in list(cfg.get("features") or []) + [cfg.get("model")]:
+        f = wakeword_file(name) if name else None
+        if f is None:
+            return {"ready": False, "phrase": cfg.get("phrase", ""), "why": f"{name or 'model'} is missing on EVO-X1"}
+        files.append({"name": name, "size": f.stat().st_size,
+                      "sha256": hashlib.sha256(f.read_bytes()).hexdigest()})
+    return {"ready": True, "phrase": cfg.get("phrase", ""), "threshold": float(cfg.get("threshold", 0.5)),
+            "model": cfg.get("model"), "features": cfg.get("features"), "files": files}
 
 
 class Bridge:
@@ -233,6 +266,13 @@ class Bridge:
                 return await http(writer, 200, "application/json", json.dumps(assistant.choices()), cors)
             if p in ("/assistant/turn", "/assistant/use"):
                 return await self.assistant_http(reader, writer, method, p, headers, cors)
+            if p == "/wakeword.json":
+                return await http(writer, 200, "application/json", json.dumps(wakeword_info()))
+            if p.startswith("/wakeword/"):
+                f = wakeword_file(p[len("/wakeword/"):])
+                if f is None:
+                    return await http(writer, 404, "text/plain", "not found")
+                return await http(writer, 200, "application/octet-stream", f.read_bytes())
             if p == "/logs.txt":
                 return await http(writer, 200, "text/plain; charset=utf-8", "\n".join(logutil.tail(200)))
             await receiver.route(reader, writer, method, path, headers, login)
