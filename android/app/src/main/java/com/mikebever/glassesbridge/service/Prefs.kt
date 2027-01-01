@@ -20,6 +20,11 @@ class Prefs(context: Context) {
     get() = sp.getBoolean("handsFree", true)
     set(v) = sp.edit().putBoolean("handsFree", v).apply()
 
+  /** Started by Mike and not stopped: start again after the phone restarts. */
+  var runAtBoot: Boolean
+    get() = sp.getBoolean("runAtBoot", false)
+    set(v) = sp.edit().putBoolean("runAtBoot", v).apply()
+
   fun asked(permission: String): Boolean = sp.getBoolean("asked:$permission", false)
 
   fun markAsked(permission: String) = sp.edit().putBoolean("asked:$permission", true).apply()

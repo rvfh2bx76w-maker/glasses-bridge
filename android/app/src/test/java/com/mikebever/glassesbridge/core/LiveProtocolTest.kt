@@ -22,6 +22,7 @@ class LiveProtocolTest {
         LiveProtocol.parse("""{"type":"error","message":"Gemini Live ended: x"}"""))
     assertEquals(LiveEvent.GoAway("10s"), LiveProtocol.parse("""{"type":"go_away","detail":"10s"}"""))
     assertEquals(LiveEvent.Stopped, LiveProtocol.parse("""{"type":"stopped"}"""))
+    assertEquals(LiveEvent.Resumed, LiveProtocol.parse("""{"type":"resumed"}"""))
     assertEquals(LiveEvent.Unknown("later"), LiveProtocol.parse("""{"type":"later"}"""))
     assertNull(LiveProtocol.parse("not json"))
     assertNull(LiveProtocol.parse("""{"no":"type"}"""))
