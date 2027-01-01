@@ -18,6 +18,7 @@ import androidx.lifecycle.lifecycleScope
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.types.Permission
 import com.mikebever.glassesbridge.core.Fix
+import com.mikebever.glassesbridge.core.MetaAiWords
 import com.mikebever.glassesbridge.core.ServerUrl
 import com.mikebever.glassesbridge.glasses.Dat
 import com.mikebever.glassesbridge.net.ServerProbe
@@ -44,7 +45,10 @@ class MainActivity : ComponentActivity() {
   // Meta AI's own permission prompt for the glasses camera / microphone.
   private val glassesPermission =
       registerForActivityResult(Wearables.RequestPermissionContract()) { result ->
-        result.onFailure { error, _ -> Bridge.error("Meta AI: ${error.description}") }
+        result.onFailure { error, _ ->
+          Log.w("GB.Main", "glasses permission error: $error: ${error.description}")
+          Bridge.error(MetaAiWords.permission(error.toString(), error.description))
+        }
         refresh()
       }
 

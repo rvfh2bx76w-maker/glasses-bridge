@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mikebever.glassesbridge.BuildConfig
 import com.mikebever.glassesbridge.core.Fix
+import com.mikebever.glassesbridge.core.HomeModel
 import com.mikebever.glassesbridge.core.SetupItem
 import com.mikebever.glassesbridge.service.Prefs
 import com.mikebever.glassesbridge.service.UiState
@@ -72,9 +73,9 @@ fun SetupScreen(s: UiState, items: List<SetupItem>, prefs: Prefs, actions: UiAct
         Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      val missing = items.count { !it.ok }
+      val summary = HomeModel.summary(items)
       Text(
-          if (missing == 0) "Everything is ready." else "$missing to fix. Each button fixes one thing.",
+          if (summary.ready) summary.headline else summary.headline + ". Each button fixes one thing.",
           color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
       Section {

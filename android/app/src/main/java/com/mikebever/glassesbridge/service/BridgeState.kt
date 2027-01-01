@@ -108,7 +108,18 @@ object Bridge {
 
   fun glasses(f: (GlassesUi) -> GlassesUi) = _state.update { it.copy(glasses = f(it.glasses)) }
 
-  fun error(message: String) = _state.update { it.copy(error = message, errorId = it.errorId + 1) }
+  private val gate = com.mikebever.glassesbridge.core.ErrorGate()
 
-  fun clearError(id: Long) = _state.update { if (it.errorId == id) it.copy(error = "") else it }
+  /** Shows [message] on the main screen, unless the user dismissed the same words recently. */
+  fun error(message: String) {
+    if (!gate.allow(message, System.currentTimeMillis())) return
+    _state.update { it.copy(error = message, errorId = it.errorId + 1) }
+  }
+
+  /** Dismiss: hides the card and keeps the same message from popping straight back. */
+  fun clearError() {
+    val current = _state.value.error
+    gate.dismiss(current, System.currentTimeMillis())
+    _state.update { if (it.error == current) it.copy(error = "") else it }
+  }
 }

@@ -14,6 +14,7 @@ import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
 import com.meta.wearable.dat.core.types.WearablesError
+import com.mikebever.glassesbridge.core.MetaAiWords
 import com.mikebever.glassesbridge.core.Registration
 import com.mikebever.glassesbridge.core.Tri
 import com.mikebever.glassesbridge.service.Bridge
@@ -84,7 +85,11 @@ object Dat {
       }
     }
     scope.launch {
-      Wearables.registrationErrorStream.collect { err -> Bridge.error("Meta AI: ${err.description}") }
+      Wearables.registrationErrorStream.collect { err ->
+        // Raw SDK text goes to the debug log only; the screen gets plain words.
+        Log.w(TAG, "registration error: $err: ${err.description}")
+        Bridge.error(MetaAiWords.registration(err.toString(), err.description))
+      }
     }
     scope.launch {
       Wearables.devices.collect { ids ->
