@@ -2,7 +2,7 @@
 
 The phone sends microphone audio (and live camera frames); this module relays them to Gemini Live and
 sends Gemini's spoken answer back. Gemini can also call five tools, which run here on EVO-X1:
-start_module, read_screen, get_status, ask_agy, ask_claude. (Hermes is retired.)
+start_module, read_screen, get_status, ask_agy, ask_claude, ask_ai, set_ai. (Hermes is retired.)
 
 iPhone -> EVO-X1 (wss://HOST/live)
   binary  0x01 + PCM16 16 kHz mono LE         microphone
@@ -21,7 +21,7 @@ sent in the x-goog-api-key header and never logged.
 """
 import asyncio, base64, json, os, re, ssl, time, urllib.error, urllib.request
 
-import logutil, wsproto, wsclient, router
+import logutil, wsproto, wsclient, router, assistant
 
 DEFAULT_URL = ("wss://generativelanguage.googleapis.com/ws/"
                "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
@@ -37,7 +37,10 @@ DEFAULT_INSTRUCTION = (
     "recent jobs with get_status, and talk to or dispatch work to Antigravity (ask_agy) "
     "on Mike's Helios workstation over Tailscale, or ask Claude about what he sees "
     "(ask_claude). When you relay an answer from "
-    "ask_agy or ask_claude, summarize it naturally in your own voice. If you are unsure what he "
+    "ask_agy or ask_claude, summarize it naturally in your own voice. Mike can also have other AIs "
+    "answer: when he says 'ask Claude ...', 'ask GPT ...' or names another AI, call ask_ai with that AI "
+    "and speak its answer as that AI's. When he says 'use Claude' (or another AI) call set_ai; after that, "
+    "pass each question to ask_ai with that AI until he says to use Gemini again. If you are unsure what he "
     "wants, ask one short question.")
 MODULES = ("list-it", "list-a-pile", "make-a-part", "concierge")
 NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -74,7 +77,29 @@ TOOLS = [{"functionDeclarations": [
                         "question": {"type": "STRING", "description": "Mike's question, in his words."}
                     },
                     "required": ["question"]}},
+    {"name": "ask_ai",
+     "description": "Ask one of Mike's other AIs (for example claude, gpt, grok, deepseek, local) a question. "
+                    "The latest glasses camera frame is sent with it. Use it when he names an AI, or when "
+                    "set_ai chose one. Takes a few seconds; say who you're asking first.",
+     "parameters": {"type": "OBJECT",
+                    "properties": {
+                        "assistant": {"type": "STRING", "description": "Which AI, as Mike said it."},
+                        "question": {"type": "STRING", "description": "Mike's question, in his words."}
+                    },
+                    "required": ["assistant", "question"]}},
+    {"name": "set_ai",
+     "description": "Mike said which AI should answer from now on, like 'use Claude'. Use gemini to answer "
+                    "yourself again.",
+     "parameters": {"type": "OBJECT",
+                    "properties": {"assistant": {"type": "STRING", "description": "Which AI, as Mike said it."}},
+                    "required": ["assistant"]}},
 ]}]
+
+
+def pick_ai(spoken):
+    """models.json assistants name for what Mike called it ('chat gpt' -> 'gpt'), or None."""
+    kind, name, _ = assistant.parse(f"use {spoken or ''}")
+    return name if kind == "use" else None
 
 
 def log(msg):
@@ -317,7 +342,7 @@ class LiveBridge:
             s = b.c.session
             jobs = [{k: j.get(k) for k in ("id", "module", "title", "status")} for j in b.book.list(5)]
             return {"phase": s.phase, "module": s.module, "waiting": b.book.needs(),
-                    "recent_jobs": jobs}, f"phase {s.phase}"
+                    "recent_jobs": jobs, "answering_ai": assistant.current()}, f"phase {s.phase}"
         if name == "ask_agy":
             prompt = str(args.get("prompt") or "").strip()
             new_chat = bool(args.get("new_chat"))
@@ -327,6 +352,24 @@ class LiveBridge:
             question = str(args.get("question") or args.get("prompt") or "").strip()
             return await asyncio.get_running_loop().run_in_executor(
                 None, call_claude, question, self.fresh_frame())
+        if name == "ask_ai":
+            who = pick_ai(args.get("assistant"))
+            if not who:
+                return {"error": f"No AI called {str(args.get('assistant'))[:40]!r} is set up.",
+                        "choices": [c["name"] for c in assistant.choices()["choices"]]}, "unknown AI"
+            question = str(args.get("question") or "").strip()
+            out = await asyncio.get_running_loop().run_in_executor(
+                None, assistant.answer, question, self.fresh_frame(), who)
+            return out, (f"{out.get('say', who)} answered" if "answer" in out else "no answer")
+        if name == "set_ai":
+            who = pick_ai(args.get("assistant"))
+            if not who:
+                return {"error": "No AI by that name.",
+                        "choices": [c["name"] for c in assistant.choices()["choices"]]}, "unknown AI"
+            assistant.set_current(who)
+            note = ("Answer yourself again." if who == "gemini" else
+                    f"From now on pass each of Mike's questions to ask_ai with assistant={who} and speak its answer.")
+            return {"answering_ai": who, "note": note}, f"{who} answers now"
         return {"error": f"unknown tool '{str(name)[:40]}'"}, "unknown tool"
 
 

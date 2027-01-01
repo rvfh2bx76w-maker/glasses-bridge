@@ -9,23 +9,25 @@
   GET  /logs.txt       newest lines of data/bridge.log
   GET  /desk/state.json, POST /desk/cmd   the SPG Glasses tab (desk.py)
   GET  /manifest.webmanifest, /static/*.png   home-screen web app (anyone; no data in them)
+  GET  /assistant.json, POST /assistant/turn, /assistant/use   any-AI answers (assistant.py)
 
 Listens on 127.0.0.1:8796 (config.json). `tailscale serve` publishes that port on the
 tailnet and adds the caller's Tailscale login, which must be in allowed_logins.
 Standard library plus numpy/Pillow (Read screen only). Start: pythonw bridge.py
 """
-import asyncio, json, os, shutil, sys, time
+import asyncio, base64, json, os, shutil, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live  # noqa: E402
+import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live, assistant  # noqa: E402
 
-VERSION = "0.6.3"
+VERSION = "0.7.0"
 CONFIG = receiver.CONFIG
 HOST = os.environ.get("GB_HOST", CONFIG.get("host", "127.0.0.1"))
 PORT = int(os.environ.get("GB_PORT", CONFIG.get("port", 8796)))
 ALLOWED = receiver.ALLOWED
+ASSIST_MAX_BODY = 8 * 1024 * 1024      # a ~15 s voice clip plus a glasses photo, as base64
 DATA = logutil.data_dir()
 STARTED = time.time()
 DESK_ORIGINS = desk.origins(CONFIG)
@@ -227,6 +229,10 @@ class Bridge:
                     return await http(writer, 404, "text/plain", "not found")
                 ctype = "image/png" if f.suffix == ".png" else "image/jpeg"
                 return await http(writer, 200, ctype, f.read_bytes(), cors)
+            if p == "/assistant.json":
+                return await http(writer, 200, "application/json", json.dumps(assistant.choices()), cors)
+            if p in ("/assistant/turn", "/assistant/use"):
+                return await self.assistant_http(reader, writer, method, p, headers, cors)
             if p == "/logs.txt":
                 return await http(writer, 200, "text/plain; charset=utf-8", "\n".join(logutil.tail(200)))
             await receiver.route(reader, writer, method, path, headers, login)
@@ -236,6 +242,35 @@ class Bridge:
                 writer.close()
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------ any-AI answers
+    async def assistant_http(self, reader, writer, method, p, headers, cors):
+        """POST /assistant/turn {text? | audio_wav_b64?, photo_b64?} and POST /assistant/use {name}."""
+        def reply(code, body):
+            return http(writer, code, "application/json", json.dumps(body, ensure_ascii=False), cors)
+        if method != "POST":
+            return await reply(405, {"error": "Use POST."})
+        body = await read_body(reader, headers, ASSIST_MAX_BODY)
+        if body is None:
+            return await reply(413, {"error": "That clip or photo is too big."})
+        try:
+            msg = json.loads(body or b"{}")
+            if not isinstance(msg, dict):
+                raise ValueError
+        except ValueError:
+            return await reply(400, {"error": "Send JSON."})
+        if p == "/assistant/use":
+            if not assistant.set_current(str(msg.get("name") or "")):
+                return await reply(400, {"error": "No AI by that name.", **assistant.choices()})
+            return await reply(200, assistant.choices())
+        try:
+            wav = base64.b64decode(msg["audio_wav_b64"]) if msg.get("audio_wav_b64") else None
+            jpeg = base64.b64decode(msg["photo_b64"]) if msg.get("photo_b64") else None
+        except (ValueError, TypeError):
+            return await reply(400, {"error": "Bad base64."})
+        out = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: assistant.turn(str(msg.get("text") or ""), wav, jpeg))
+        return await reply(200, out)
 
     # ------------------------------------------------------------------ desk (SPG Glasses tab)
     def desk_summary(self):

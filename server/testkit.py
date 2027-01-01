@@ -264,6 +264,9 @@ class Service:
         for m in models["modules"].values():
             for job, targets in m.items():
                 m[job] = [t for t in targets if t["provider"] == "estate"]
+        for name, a in models.get("assistants", {}).items():       # every AI answers from the stub
+            if isinstance(a, dict):
+                a["models"] = [{"provider": "estate", "model": f"stub-{name}"}]
         (self.dir / "models.json").write_text(json.dumps(models))
         self.env = {**os.environ, "GB_DATA": str(self.dir / "data"), "GB_CONFIG": str(self.dir / "config.json"),
                     "GB_MODULES": str(self.dir / "modules.json"), "GB_MODELS": str(self.dir / "models.json"),

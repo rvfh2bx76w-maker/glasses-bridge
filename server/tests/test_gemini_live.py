@@ -151,7 +151,7 @@ def test_live_end_to_end(stub, tmp_path):
             await c.send("hello", {"app": "test", "capabilities": {}})
             w = await c.expect(lambda m: m["type"] == "welcome")
             assert "live" in w["payload"]["features"]
-            assert w["payload"]["server_version"] == "0.6.3"
+            assert w["payload"]["server_version"] == "0.7.0"
             code, body = await http_get(svc.port, "/health", LOGIN)
             assert json.loads(body)["live"] == {"active": False}
             code, body = await http_get(svc.port, "/health")            # anyone: no detail
@@ -168,7 +168,7 @@ def test_live_end_to_end(stub, tmp_path):
             assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
             assert "Mike" in setup["systemInstruction"]["parts"][0]["text"]
             names = {f["name"] for f in setup["tools"][0]["functionDeclarations"]}
-            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_claude"}
+            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_claude", "ask_ai", "set_ai"}
             ready = await phone.get("ready")
             assert ready["model"] == "gemini-4-live" and ready["voice"] == "Aoede"
             assert mock.headers.get("x-goog-api-key") == KEY
@@ -800,6 +800,36 @@ def test_live_closes_a_silent_phone(stub, tmp_path):
             phone, _ = await open_ready(svc, mock)
             await asyncio.wait_for(phone.closed.wait(), 6)
             await asyncio.wait_for(mock.closed.wait(), 6)
+        finally:
+            svc.stop()
+            await mock.stop()
+    run(go())
+
+
+def test_ask_ai_and_set_ai_tools(stub, tmp_path):
+    """Gemini hands a question to another AI (through models.json assistants) and can switch who answers."""
+    async def go():
+        mock = await MockGemini().start()
+        svc = make_service(stub, tmp_path, mock.url)
+        try:
+            phone, _ = await open_ready(svc, mock)
+            await mock.expect("setup")
+            await mock.send({"toolCall": {"functionCalls": [
+                {"id": "q1", "name": "ask_ai", "args": {"assistant": "Chat GPT", "question": "what is this"}}]}})
+            r = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]["response"]["result"]
+            assert r["assistant"] == "gpt" and "answer" in r
+            assert any(c[1].get("model") == "stub-gpt" for c in stub.calls)
+
+            await mock.send({"toolCall": {"functionCalls": [
+                {"id": "s1", "name": "set_ai", "args": {"assistant": "claude"}}]}})
+            r = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]["response"]["result"]
+            assert r["answering_ai"] == "claude" and "ask_ai" in r["note"]
+
+            await mock.send({"toolCall": {"functionCalls": [
+                {"id": "q2", "name": "ask_ai", "args": {"assistant": "nobody", "question": "hi"}}]}})
+            r = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]["response"]["result"]
+            assert "error" in r and "claude" in r["choices"]
+            await phone.close()
         finally:
             svc.stop()
             await mock.stop()
