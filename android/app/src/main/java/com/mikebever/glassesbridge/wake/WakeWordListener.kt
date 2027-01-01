@@ -134,13 +134,15 @@ class WakeWordListener(
   fun stop() {
     if (!running) return
     running = false
-    thread?.join(500)
-    thread = null
+    // Stop the recording first, so a blocked read returns; free the models only once the loop is done.
     try {
       record?.stop()
     } catch (_: IllegalStateException) {}
+    val t = thread
+    t?.join(2000)
+    thread = null
     record?.release()
     record = null
-    nets.close()
+    if (t?.isAlive == true) Log.w(tag, "wake loop still running; models left open") else nets.close()
   }
 }

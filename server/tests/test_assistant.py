@@ -34,6 +34,7 @@ def models(tmp_path, monkeypatch):
     monkeypatch.setenv("GB_DATA", str(tmp_path / "data"))
     (tmp_path / "data").mkdir()
     router._cache["mtime"] = None
+    assistant._turns.clear()
     return cfg
 
 
@@ -53,6 +54,24 @@ def test_vision_words():
     assert assistant.wants_vision("what am I looking at")
     assert assistant.wants_vision("read this label")
     assert not assistant.wants_vision("what's the capital of France")
+    assert not assistant.wants_vision("is that true")  # "that" alone doesn't need a photo
+
+
+def test_turn_limit(models, monkeypatch):
+    models["assistant_limits"] = {"per_minute": 2, "per_day": 3}
+    import os, pathlib
+    pathlib.Path(os.environ["GB_MODELS"]).write_text(json.dumps(models))
+    router._cache["mtime"] = None
+    monkeypatch.setattr(assistant, "answer", lambda q, j=None, n=None: {"answer": "ok", "assistant": n})
+    assert assistant.turn("hello there")["answer"] == "ok"
+    assert assistant.turn("hello again")["answer"] == "ok"
+    assert "a minute" in assistant.turn("third one")["error"]
+    # the photo retry of a question doesn't count again
+    assert assistant.turn("what is this", jpeg=b"x")["answer"] == "ok"
+    assistant._turns[:] = [t - 120 for t in assistant._turns]
+    assert assistant.turn("later")["answer"] == "ok"
+    assistant._turns[:] = [t - 120 for t in assistant._turns]
+    assert "today's limit" in assistant.turn("and later")["error"]
 
 
 def test_turn_switch_ask_and_photo(models, monkeypatch):

@@ -53,7 +53,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -149,6 +151,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       }
     }
     watchNetwork()
+    scope.launch { Bridge.state.map { it.glasses.session == "started" }.distinctUntilChanged().collect { updateWake() } }
     scope.launch {
       // Who answers, and the wake-word models: fetched from EVO-X1 once it answers, then kept up.
       while (isActive) {
@@ -867,12 +870,16 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
   private var wakeThreshold = 0.5f
   private var assistJob: Job? = null
   private val jsonType = "application/json".toMediaType()
+  // Plain requests to EVO-X1 get a hard deadline: a stalled answer must not leave the wake word waiting forever.
+  private val http by lazy {
+    client.newBuilder().readTimeout(45, TimeUnit.SECONDS).callTimeout(100, TimeUnit.SECONDS).pingInterval(0, TimeUnit.SECONDS).build()
+  }
 
   private fun get(path: String): String? {
     val b = Request.Builder().url(ServerUrl.https(prefs.serverUrl, path))
     prefs.authHeaders().forEach { (k, v) -> b.header(k, v) }
     return try {
-      client.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+      http.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
     } catch (e: Exception) {
       Log.w(tag, "GET $path: $e")
       null
@@ -883,7 +890,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     val b = Request.Builder().url(ServerUrl.https(prefs.serverUrl, path))
     prefs.authHeaders().forEach { (k, v) -> b.header(k, v) }
     return try {
-      client.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null }
+      http.newCall(b.build()).execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null }
     } catch (e: Exception) {
       Log.w(tag, "GET $path: $e")
       null
@@ -894,7 +901,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     val b = Request.Builder().url(ServerUrl.https(prefs.serverUrl, path)).post(json.toRequestBody(jsonType))
     prefs.authHeaders().forEach { (k, v) -> b.header(k, v) }
     return try {
-      client.newCall(b.build()).execute().use { r -> r.body?.string() }
+      http.newCall(b.build()).execute().use { r -> r.body?.string() }
     } catch (e: Exception) {
       Log.w(tag, "POST $path: $e")
       null
@@ -951,6 +958,8 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
         when {
           !prefs.wakeWord -> "off"
           liveWanted -> "paused for Live"
+          // Only while the glasses are connected: no always-on mic (or battery) when they're folded or away.
+          Bridge.state.value.glasses.session != "started" -> "waits for the glasses"
           !micGranted() -> "needs the microphone permission"
           nets == null -> "waiting for EVO-X1"
           !ensureMicType() -> "open the app once to turn it on"
