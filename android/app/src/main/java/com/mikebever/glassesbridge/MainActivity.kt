@@ -180,6 +180,8 @@ class MainActivity : ComponentActivity() {
       Fix.ALLOW_GLASSES_MIC -> requestGlasses(Permission.MICROPHONE)
       Fix.OPEN_TAILSCALE -> if (Dat.installed(this, TAILSCALE)) openApp(TAILSCALE) else openStore(TAILSCALE)
       Fix.RETRY_SERVER -> refresh()
+      Fix.ALLOW_PHOTOS ->
+          askOnce(if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE)
     }
   }
 

@@ -30,6 +30,29 @@ class Prefs(context: Context) {
     get() = sp.getBoolean("runAtBoot", false)
     set(v) = sp.edit().putBoolean("runAtBoot", v).apply()
 
+  /** Send new phone photos and screenshots to List It's inbox on EVO-X1. */
+  var sendShots: Boolean
+    get() = sp.getBoolean("sendShots", false)
+    set(v) = sp.edit().putBoolean("sendShots", v).apply()
+
+  /** Only pictures added at or after this time (seconds) are sent: set when sending is turned on. */
+  var shotsSince: Long
+    get() = sp.getLong("shotsSince", 0)
+    set(v) = sp.edit().putLong("shotsSince", v).apply()
+
+  var shotsSent: Int
+    get() = sp.getInt("shotsSent", 0)
+    set(v) = sp.edit().putInt("shotsSent", v).apply()
+
+  fun shotIds(): Set<Long> = (sp.getString("shotIds", "") ?: "").split(',').mapNotNull { it.toLongOrNull() }.toSet()
+
+  /** Remembers a picture as handled (the last 500 are kept, enough for anything still in the window). */
+  @Synchronized
+  fun addShotId(id: Long) {
+    val ids = (sp.getString("shotIds", "") ?: "").split(',').filter { it.isNotEmpty() }.takeLast(499) + id.toString()
+    sp.edit().putString("shotIds", ids.joinToString(",")).apply()
+  }
+
   fun asked(permission: String): Boolean = sp.getBoolean("asked:$permission", false)
 
   fun markAsked(permission: String) = sp.edit().putBoolean("asked:$permission", true).apply()

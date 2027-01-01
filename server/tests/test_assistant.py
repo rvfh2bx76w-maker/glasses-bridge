@@ -164,3 +164,41 @@ def test_wakeword_files(tmp_path):
     finally:
         svc.stop()
         stub.stop()
+
+
+def _post_bytes(port, path, data, headers, login):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                               headers={"Tailscale-User-Login": login, **headers})
+    try:
+        with urllib.request.urlopen(r, timeout=20) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        return e.code, json.loads(raw) if raw.startswith(b"{") else {}
+
+
+def test_phone_captures(tmp_path):
+    stub = Stub()
+    svc = Service(stub, folder=tmp_path)
+    try:
+        svc.start()
+        jpeg = b"\xff\xd8\xff\xe0" + b"photo" * 100
+        h = {"X-Capture-Kind": "screenshot", "X-Capture-Taken": "1798790400000", "Content-Type": "image/jpeg"}
+        code, d = _post_bytes(svc.port, "/captures", jpeg, h, Service.LOGIN)
+        assert code == 200 and d["duplicate"] is False and d["file"].endswith(".jpg") and "_screenshot_" in d["file"]
+        # falls back to data/captures here: the Google Drive folder isn't on this machine
+        saved = tmp_path / "data" / "captures" / d["file"]
+        assert saved.read_bytes() == jpeg
+        # List It moves files away; the same picture isn't written again
+        saved.unlink()
+        code, d2 = _post_bytes(svc.port, "/captures", jpeg, h, Service.LOGIN)
+        assert code == 200 and d2["duplicate"] is True and not saved.exists()
+        code, d3 = _post_bytes(svc.port, "/captures", b"hello", h, Service.LOGIN)
+        assert code == 400
+        code, d4 = _post_bytes(svc.port, "/captures", jpeg, h, "someone@else")
+        assert code == 403
+        code, body = http_get(svc.port, "/captures.json", Service.LOGIN)
+        assert code == 200 and json.loads(body)["total"] == 1
+    finally:
+        svc.stop()
+        stub.stop()

@@ -26,6 +26,7 @@ enum class Fix {
   ALLOW_NOTIFICATIONS,
   OPEN_TAILSCALE,
   RETRY_SERVER,
+  ALLOW_PHOTOS,
 }
 
 enum class Tri {

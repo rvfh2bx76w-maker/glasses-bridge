@@ -23,6 +23,7 @@ import com.mikebever.glassesbridge.MainActivity
 import com.mikebever.glassesbridge.R
 import com.mikebever.glassesbridge.audio.LiveAudio
 import com.mikebever.glassesbridge.audio.Speaker
+import com.mikebever.glassesbridge.capture.ShotSync
 import com.mikebever.glassesbridge.core.AiChoice
 import com.mikebever.glassesbridge.core.Assist
 import com.mikebever.glassesbridge.core.AssistReply
@@ -152,6 +153,8 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     }
     watchNetwork()
     scope.launch { Bridge.state.map { it.glasses.session == "started" }.distinctUntilChanged().collect { updateWake() } }
+    shots.start()
+    showShots()
     scope.launch {
       // Who answers, and the wake-word models: fetched from EVO-X1 once it answers, then kept up.
       while (isActive) {
@@ -171,6 +174,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     started = false
     stopLive(say = false, now = true)
     stopWake()
+    shots.stop()
     readJob?.cancel()
     glasses.stop()
     control.stop()
@@ -390,6 +394,14 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     when {
       name.startsWith("ai:") -> {
         scope.launch { useAi(name.removePrefix("ai:")) }
+        return
+      }
+      name == "shots:on" || name == "shots:off" -> {
+        val on = name == "shots:on"
+        if (on && !prefs.sendShots) prefs.shotsSince = System.currentTimeMillis() / 1000 // only pictures from now on
+        prefs.sendShots = on
+        showShots()
+        if (on) shots.nudge()
         return
       }
       name == "wake:on" || name == "wake:off" -> {
@@ -908,8 +920,62 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     }
   }
 
+  // ------------------------------------------------------------------ phone photos for List It
+
+  private val shots: ShotSync by lazy {
+    ShotSync(
+        ctx,
+        prefs,
+        scope,
+        upload = { bytes, kind, taken -> uploadShot(bytes, kind, taken) },
+        onState = { sent, waiting, last, note ->
+          Bridge.update {
+            it.copy(shots = it.shots.copy(on = prefs.sendShots, allowed = shots.allowed(), sent = sent, waiting = waiting,
+                last = last.ifEmpty { it.shots.last }, note = note))
+          }
+        },
+    )
+  }
+
+  private fun showShots() {
+    Bridge.update { it.copy(shots = it.shots.copy(on = prefs.sendShots, allowed = shots.allowed(), sent = prefs.shotsSent)) }
+  }
+
+  private fun uploadShot(bytes: ByteArray, kind: String, taken: Long): String? {
+    val type = (if (bytes.size > 3 && bytes[0] == 0x89.toByte()) "image/png" else "image/jpeg").toMediaType()
+    val b =
+        Request.Builder()
+            .url(ServerUrl.https(prefs.serverUrl, "/captures"))
+            .post(bytes.toRequestBody(type))
+            .header("X-Capture-Kind", kind)
+            .header("X-Capture-Taken", taken.toString())
+    prefs.authHeaders().forEach { (k, v) -> b.header(k, v) }
+    return try {
+      http.newCall(b.build()).execute().use { r ->
+        val body = r.body?.string().orEmpty()
+        if (!r.isSuccessful) {
+          Log.w(tag, "capture: ${r.code} $body")
+          // A picture EVO-X1 refuses (not a JPEG or PNG, too big) is skipped, not retried forever.
+          if (r.code == 400 || r.code == 413) "skipped" else null
+        } else {
+          val o = JSONObject(body)
+          Bridge.update { it.copy(shots = it.shots.copy(folder = o.optString("folder"))) }
+          o.optString("file").ifEmpty { "sent" }
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(tag, "capture: $e")
+      null
+    }
+  }
+
   /** Who answers, and the wake-word model files (downloaded once, checked by hash). Runs off the main thread. */
   private fun refreshAssist() {
+    get("/captures.json")?.let { body ->
+      runCatching { JSONObject(body).optString("folder") }.getOrNull()?.let { f ->
+        Bridge.update { it.copy(shots = it.shots.copy(folder = f, allowed = shots.allowed())) }
+      }
+    }
     get("/assistant.json")?.let { body ->
       val (cur, list) = Assist.parseChoices(body)
       assistChoices = list

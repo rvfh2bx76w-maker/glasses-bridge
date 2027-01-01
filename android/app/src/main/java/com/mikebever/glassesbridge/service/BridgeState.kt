@@ -88,6 +88,16 @@ data class AssistUi(
     val who: String = "",
 )
 
+data class ShotsUi(
+    val on: Boolean = false,
+    val allowed: Boolean = true,
+    val sent: Int = 0,
+    val waiting: Int = 0,
+    val last: String = "",
+    val note: String = "",
+    val folder: String = "",
+)
+
 data class ServerUi(
     val reach: ServerReach = ServerReach.UNKNOWN,
     val detail: String = "",
@@ -105,6 +115,7 @@ data class UiState(
     val read: ReadUi = ReadUi(),
     val module: ModuleUi = ModuleUi(),
     val assist: AssistUi = AssistUi(),
+    val shots: ShotsUi = ShotsUi(),
     val modules: Map<String, String> = emptyMap(),
     val listen: String = "off",
     val error: String = "",
