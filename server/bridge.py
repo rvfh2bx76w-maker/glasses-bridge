@@ -11,6 +11,8 @@
   GET  /manifest.webmanifest, /static/*.png   home-screen web app (anyone; no data in them)
   GET  /assistant.json, POST /assistant/turn, /assistant/use   any-AI answers (assistant.py)
   GET  /wakeword.json, /wakeword/<model>.tflite   wake-word models for the phone (data/wakeword)
+  POST /captures                                  a new phone photo or screenshot for List It
+  GET  /captures.json                             where captures go, and how many arrived today
 
 Listens on 127.0.0.1:8796 (config.json). `tailscale serve` publishes that port on the
 tailnet and adds the caller's Tailscale login, which must be in allowed_logins.
@@ -23,12 +25,13 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live, assistant  # noqa: E402
 
-VERSION = "0.7.2"
+VERSION = "0.8.0"
 CONFIG = receiver.CONFIG
 HOST = os.environ.get("GB_HOST", CONFIG.get("host", "127.0.0.1"))
 PORT = int(os.environ.get("GB_PORT", CONFIG.get("port", 8796)))
 ALLOWED = receiver.ALLOWED
 ASSIST_MAX_BODY = 8 * 1024 * 1024      # a ~15 s voice clip plus a glasses photo, as base64
+CAPTURE_MAX_BODY = 40 * 1024 * 1024    # one full-size phone photo or screenshot
 DATA = logutil.data_dir()
 STARTED = time.time()
 DESK_ORIGINS = desk.origins(CONFIG)
@@ -75,7 +78,7 @@ async def http(writer, code, ctype, body, extra=None):
         writer.close()
 
 
-async def read_body(reader, headers, limit):
+async def read_body(reader, headers, limit, timeout=10):
     """The request body, or None when it is bigger than limit."""
     try:
         n = int(headers.get("content-length") or 0)
@@ -85,7 +88,69 @@ async def read_body(reader, headers, limit):
         return None
     if n <= 0:
         return b""
-    return await asyncio.wait_for(reader.readexactly(n), 10)
+    return await asyncio.wait_for(reader.readexactly(n), timeout)
+
+
+# ---------------------------------------------------------------------- phone captures for List It
+# New phone photos and screenshots land as loose files in List It's inbox folder on Google Drive
+# (models.json "captures": {"dir": ...}); List It groups loose files into items by time and moves
+# what it used to Done/. A local index of hashes stops a file being written twice, even after
+# List It has moved it away.
+def captures_dir():
+    try:
+        import router
+        d = (router.config().get("captures") or {}).get("dir") or ""
+    except Exception:
+        d = ""
+    p = Path(d) if d else None
+    if p is not None and p.is_absolute() and p.parent.is_dir():
+        return p
+    return DATA / "captures"
+
+
+def _capture_index():
+    f = DATA / "captures_index.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_capture(body, kind, taken_ms):
+    """-> (relative file name, duplicate?) or raises ValueError for a body that isn't a JPEG or PNG."""
+    if body[:3] == b"\xff\xd8\xff":
+        ext = ".jpg"
+    elif body[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = ".png"
+    else:
+        raise ValueError("not a JPEG or PNG")
+    kind = kind if kind in ("photo", "screenshot") else "photo"
+    digest = hashlib.sha256(body).hexdigest()
+    index = _capture_index()
+    if digest in index:
+        return index[digest]["file"], True
+    try:
+        t = time.localtime(int(taken_ms) / 1000) if taken_ms else time.localtime()
+    except (ValueError, OverflowError, OSError):
+        t = time.localtime()
+    name = f"{time.strftime('%Y%m%d-%H%M%S', t)}_{kind}_{digest[:8]}{ext}"
+    d = captures_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = DATA / f".capture-{digest[:16]}.part"      # written locally, then moved in whole
+    tmp.write_bytes(body)
+    shutil.move(str(tmp), str(d / name))
+    index[digest] = {"file": name, "kind": kind, "bytes": len(body), "at": int(time.time())}
+    f = DATA / "captures_index.json"
+    f.with_suffix(".tmp").write_text(json.dumps(index), encoding="utf-8")
+    f.with_suffix(".tmp").replace(f)
+    return name, False
+
+
+def captures_info():
+    index = _capture_index()
+    day = time.strftime("%Y%m%d")
+    return {"dir": str(captures_dir()), "folder": captures_dir().name,
+            "today": sum(1 for v in index.values() if v["file"].startswith(day)), "total": len(index)}
 
 
 def wakeword_config():
@@ -266,6 +331,10 @@ class Bridge:
                 return await http(writer, 200, "application/json", json.dumps(assistant.choices()), cors)
             if p in ("/assistant/turn", "/assistant/use"):
                 return await self.assistant_http(reader, writer, method, p, headers, cors)
+            if p == "/captures.json":
+                return await http(writer, 200, "application/json", json.dumps(captures_info()))
+            if p == "/captures":
+                return await self.capture_http(reader, writer, method, headers)
             if p == "/wakeword.json":
                 return await http(writer, 200, "application/json", json.dumps(wakeword_info()))
             if p.startswith("/wakeword/"):
@@ -282,6 +351,31 @@ class Bridge:
                 writer.close()
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------ phone captures
+    async def capture_http(self, reader, writer, method, headers):
+        """POST /captures, body = the JPEG or PNG, X-Capture-Kind: photo|screenshot, X-Capture-Taken: ms."""
+        def reply(code, body):
+            return http(writer, code, "application/json", json.dumps(body))
+        if method != "POST":
+            return await reply(405, {"error": "Use POST."})
+        try:
+            body = await read_body(reader, headers, CAPTURE_MAX_BODY, timeout=120)
+        except asyncio.TimeoutError:
+            return await reply(400, {"error": "The upload stopped part way."})
+        if body is None:
+            return await reply(413, {"error": "That picture is too big."})
+        try:
+            name, dup = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: save_capture(body, headers.get("x-capture-kind", ""), headers.get("x-capture-taken", "")))
+        except ValueError as e:
+            return await reply(400, {"error": str(e)})
+        except OSError as e:
+            log(f"capture not saved: {e!r}")
+            return await reply(409, {"error": "EVO-X1 couldn't save it to the inbox folder."})
+        if not dup:
+            log(f"capture saved: {name} ({len(body)} bytes)")
+        return await reply(200, {"ok": True, "file": name, "duplicate": dup, **captures_info()})
 
     # ------------------------------------------------------------------ any-AI answers
     async def assistant_http(self, reader, writer, method, p, headers, cors):

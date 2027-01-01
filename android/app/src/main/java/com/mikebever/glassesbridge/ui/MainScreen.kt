@@ -156,6 +156,7 @@ fun MainScreen(s: UiState, items: List<SetupItem>, home: HomeInputs, actions: Ui
       val live: @Composable ColumnScope.() -> Unit = {
         LiveTile(s, views.getValue(Tile.LIVE), flash == Tile.LIVE) { onTap(Tile.LIVE) }
         AskPanel(s, actions)
+        ShotsPanel(s, actions)
       }
       val tiles: @Composable ColumnScope.() -> Unit = {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -522,6 +523,48 @@ private fun AskPanel(s: UiState, actions: UiActions) {
           SelectionContainer { Text(a.answer, fontSize = 15.sp) }
         }
       }
+    }
+  }
+}
+
+/** New phone photos and screenshots go to List It's inbox folder, only while this is on. */
+@Composable
+private fun ShotsPanel(s: UiState, actions: UiActions) {
+  val sh = s.shots
+  val folder = sh.folder.ifEmpty { "List It Inbox" }
+  Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(16.dp)) {
+    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+          Text("Send new photos to List It", fontWeight = FontWeight.SemiBold)
+          Text(
+              if (sh.on) "Photos and screenshots you take from now on go to \"$folder\" in your Google Drive. Older pictures and other apps' images are never sent."
+              else "Off. When on, only photos and screenshots you take after turning it on are sent to \"$folder\".",
+              fontSize = 12.sp,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        Switch(
+            checked = sh.on,
+            onCheckedChange = {
+              actions.cmd(if (it) "shots:on" else "shots:off")
+              if (it && !sh.allowed) actions.fix(com.mikebever.glassesbridge.core.Fix.ALLOW_PHOTOS)
+            },
+        )
+      }
+      if (sh.on && !sh.allowed) {
+        OutlinedButton(onClick = { actions.fix(com.mikebever.glassesbridge.core.Fix.ALLOW_PHOTOS) }) { Text("Allow photo access") }
+      }
+      if (sh.on || sh.sent > 0) {
+        Text(
+            buildString {
+              append("Sent: ${sh.sent}")
+              if (sh.waiting > 0) append(" · waiting: ${sh.waiting}")
+            },
+            fontSize = 13.sp,
+        )
+      }
+      if (sh.note.isNotBlank()) Text(sh.note, color = Warn, fontSize = 13.sp)
     }
   }
 }

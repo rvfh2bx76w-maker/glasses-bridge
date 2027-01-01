@@ -211,5 +211,9 @@
       "melspectrogram.tflite",
       "embedding_model.tflite"
     ]
+  },
+  "captures": {
+    "_doc": "New phone photos and screenshots (only those taken after 'Send new photos to List It' is turned on in the app) are saved here as loose files; List It groups them into items and moves what it used to Done/. Falls back to data/captures when this folder's parent isn't there.",
+    "dir": "G:\\My Drive\\List It Inbox"
   }
 }
