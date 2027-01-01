@@ -87,6 +87,119 @@
           "model": "anthropic/claude-sonnet-4.5"
         }
       ]
+    },
+    "assistant": {
+      "transcribe": [
+        {
+          "provider": "gemini",
+          "model": "gemini-4-helium"
+        }
+      ]
+    }
+  },
+  "assistant_default": "gemini",
+  "assistants": {
+    "_doc": "Which AI answers a spoken question (assistant.py). Say 'use Claude' to switch, or 'ask GPT ...' for one question. Targets are tried in order; keys stay in the vault on EVO-X1.",
+    "gemini": {
+      "say": "Gemini",
+      "aliases": [
+        "google"
+      ],
+      "vision": true,
+      "models": [
+        {
+          "provider": "gemini",
+          "model": "gemini-4-helium"
+        },
+        {
+          "provider": "openrouter",
+          "model": "google/gemini-helium"
+        }
+      ]
+    },
+    "claude": {
+      "say": "Claude",
+      "aliases": [
+        "anthropic"
+      ],
+      "vision": true,
+      "models": [
+        {
+          "provider": "openrouter",
+          "model": "anthropic/claude-sonnet-5.6"
+        },
+        {
+          "provider": "openrouter",
+          "model": "anthropic/claude-sonnet-4.5"
+        }
+      ]
+    },
+    "gpt": {
+      "say": "GPT",
+      "aliases": [
+        "chat gpt",
+        "chatgpt",
+        "openai",
+        "g p t"
+      ],
+      "vision": true,
+      "models": [
+        {
+          "provider": "openrouter",
+          "model": "openai/gpt-6.2-sol"
+        }
+      ]
+    },
+    "grok": {
+      "say": "Grok",
+      "aliases": [
+        "x ai",
+        "xai"
+      ],
+      "vision": true,
+      "models": [
+        {
+          "provider": "openrouter",
+          "model": "x-ai/grok-4.7"
+        }
+      ]
+    },
+    "deepseek": {
+      "say": "DeepSeek",
+      "aliases": [
+        "deep seek"
+      ],
+      "vision": true,
+      "models": [
+        {
+          "provider": "openrouter",
+          "model": "deepseek/deepseek-v4.1-flash"
+        }
+      ]
+    },
+    "local": {
+      "say": "the local model",
+      "aliases": [
+        "local",
+        "local model",
+        "evo",
+        "my server"
+      ],
+      "vision": true,
+      "models": [
+        {
+          "provider": "estate",
+          "model": "route:general"
+        },
+        {
+          "provider": "estate",
+          "model": "auto"
+        },
+        {
+          "provider": "estate",
+          "model": "route:vision"
+        }
+      ]
     }
   }
 }
