@@ -117,3 +117,31 @@ def test_http_endpoints(tmp_path):
     finally:
         svc.stop()
         stub.stop()
+
+
+def test_wakeword_files(tmp_path):
+    stub = Stub()
+    svc = Service(stub, folder=tmp_path)
+    try:
+        svc.start()
+        code, body = http_get(svc.port, "/wakeword.json", Service.LOGIN)
+        d = json.loads(body)
+        assert code == 200 and d["ready"] is False and d["phrase"] == "Hey Jarvis"
+        svc.stop()
+        ww = tmp_path / "data" / "wakeword"
+        ww.mkdir(parents=True, exist_ok=True)
+        for n in ("melspectrogram.tflite", "embedding_model.tflite", "hey_jarvis_v0.1.tflite"):
+            (ww / n).write_bytes(n.encode())
+        (ww / "secret.txt").write_text("no")
+        svc.start()
+        code, body = http_get(svc.port, "/wakeword.json", Service.LOGIN)
+        d = json.loads(body)
+        assert d["ready"] and [f["name"] for f in d["files"]][-1] == "hey_jarvis_v0.1.tflite"
+        code, body = http_get(svc.port, "/wakeword/hey_jarvis_v0.1.tflite", Service.LOGIN)
+        assert code == 200 and body == b"hey_jarvis_v0.1.tflite"
+        assert http_get(svc.port, "/wakeword/secret.txt", Service.LOGIN)[0] == 404
+        assert http_get(svc.port, "/wakeword/..%2Fconfig.json", Service.LOGIN)[0] == 404
+        assert http_get(svc.port, "/wakeword.json", "someone@else")[0] == 403
+    finally:
+        svc.stop()
+        stub.stop()

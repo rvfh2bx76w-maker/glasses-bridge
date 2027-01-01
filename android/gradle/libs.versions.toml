@@ -9,6 +9,7 @@ mwdat = "1.2.0"
 okhttp = "4.12.0"
 junit = "4.13.2"
 orgJson = "20240303"
+tflite = "2.17.0"
 
 [libraries]
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
@@ -24,6 +25,8 @@ mwdat-speech = { group = "com.meta.wearable", name = "mwdat-speech", version.ref
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
+# Wake word on the phone (openWakeWord-style models, run on the CPU)
+tflite = { group = "org.tensorflow", name = "tensorflow-lite", version.ref = "tflite" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
