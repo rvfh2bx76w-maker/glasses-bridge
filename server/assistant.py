@@ -24,9 +24,31 @@ SYSTEM = ("You are {say}, answering a question Mike asked out loud while wearing
 TRANSCRIBE = ("Write down exactly what the speaker says in this clip, as plain text, nothing else. "
               "If nobody speaks, reply with nothing.")
 # Questions that need to see: the phone takes a photo with the glasses before asking.
-_VISION = re.compile(r"\b(look(ing)?|see|seeing|this|that|these|those|here|in front|holding|read|reading|"
+_VISION = re.compile(r"\b(look(ing)?|see|seeing|this|these|those|in front|holding|read|reading|"
                      r"what am i|what is it|what's it|identify|color|colour|how many|which one|sign|label|screen)\b")
 _LEAD = re.compile(r"^(hey|ok|okay|so|um|uh|please)\s+")
+
+
+# Paid AIs: a cap on turns, so a TV or a stuck trigger can't run up a bill. models.json
+# "assistant_limits" {"per_minute": 8, "per_day": 200} can change it.
+_turns = []
+
+
+def _over_limit(now=None):
+    now = time.time() if now is None else now
+    try:
+        lim = router.config().get("assistant_limits") or {}
+    except Exception:
+        lim = {}
+    per_min, per_day = int(lim.get("per_minute", 8)), int(lim.get("per_day", 200))
+    with _lock:
+        _turns[:] = [t for t in _turns if now - t < 86400]
+        if sum(1 for t in _turns if now - t < 60) >= per_min:
+            return "That's a lot of questions in a minute. Give me a moment."
+        if len(_turns) >= per_day:
+            return "That's today's limit for AI questions. It resets in a day."
+        _turns.append(now)
+    return None
 
 
 def log(msg):
@@ -138,7 +160,7 @@ def answer(question, jpeg=None, name=None):
     t0 = time.monotonic()
     for target in spec["models"]:
         try:
-            text = (router.chat(target, msgs, max_tokens=400, timeout=45) or "").strip()
+            text = (router.chat(target, msgs, max_tokens=400, timeout=30) or "").strip()
         except Exception as e:                 # next target; never log the text: it may hold a key
             last = type(e).__name__
             continue
@@ -167,6 +189,13 @@ def turn(text=None, wav=None, jpeg=None):
         {heard, error}                             speak the error
     """
     heard = (text or "").strip()
+    if not heard and not wav:
+        return {"heard": "", "error": "I didn't catch anything."}
+    if jpeg is None:  # the photo retry is the same question, not a new one
+        over = _over_limit()
+        if over:
+            log("turn refused: over the limit")
+            return {"heard": heard, "error": over}
     if not heard and wav:
         try:
             heard = transcribe(wav)
