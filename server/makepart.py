@@ -246,3 +246,22 @@ class Adapter:
         finally:
             with self.lock:
                 self.watching.discard(job_id)
+
+
+def transcribe_audio_with_gemini(audio_b64: str, mime_type: str = "audio/mp4", api_key: str = "") -> str | None:
+    """Transcribe glasses/phone voice notes via Gemini Audio API without local Whisper.
+
+    Added by hand on EVO-X1 in Dec 2026 and brought into git as is; nothing calls it yet."""
+    import os as _os
+    key = (api_key or _os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key or not audio_b64:
+        return None
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={key}"
+    body = {"contents": [{"parts": [{"text": "Transcribe this voice request concisely as plain text."}, {"inline_data": {"mime_type": mime_type, "data": audio_b64}}]}]}
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            res = json.loads(r.read())
+        return (res["candidates"][0]["content"]["parts"][0]["text"] or "").strip() or None
+    except Exception:
+        return None

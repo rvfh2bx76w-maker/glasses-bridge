@@ -151,7 +151,7 @@ def test_live_end_to_end(stub, tmp_path):
             await c.send("hello", {"app": "test", "capabilities": {}})
             w = await c.expect(lambda m: m["type"] == "welcome")
             assert "live" in w["payload"]["features"]
-            assert w["payload"]["server_version"] == "0.6.1"
+            assert w["payload"]["server_version"] == "0.6.2"
             code, body = await http_get(svc.port, "/health", LOGIN)
             assert json.loads(body)["live"] == {"active": False}
             code, body = await http_get(svc.port, "/health")            # anyone: no detail
@@ -168,7 +168,7 @@ def test_live_end_to_end(stub, tmp_path):
             assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
             assert "Mike" in setup["systemInstruction"]["parts"][0]["text"]
             names = {f["name"] for f in setup["tools"][0]["functionDeclarations"]}
-            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_hermes", "ask_claude"}
+            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_claude"}
             ready = await phone.get("ready")
             assert ready["model"] == "gemini-4-live" and ready["voice"] == "Aoede"
             assert mock.headers.get("x-goog-api-key") == KEY
@@ -550,8 +550,8 @@ def test_wsclient_roundtrip_with_async_context_manager():
     asyncio.run(asyncio.wait_for(go(), 20))
 
 
-def test_ask_agy_and_ask_hermes_tools(stub, tmp_path):
-    """Gemini calls ask_agy and ask_hermes -> POSTs to Helios /api/glasses-voice/turn (and /start if new_chat)."""
+def test_ask_agy_tool_and_hermes_retired(stub, tmp_path):
+    """Gemini calls ask_agy -> POSTs to Helios /api/glasses-voice/turn (and /start if new_chat)."""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -622,15 +622,13 @@ def test_ask_agy_and_ask_hermes_tools(stub, tmp_path):
             assert calls[0]["body"]["new_chat"] is True and calls[0]["body"]["agent"] == "antigravity"
             assert calls[1]["auth"] == "Bearer tok-xyz"
 
-            # ask_hermes with custom profile
+            # ask_hermes is retired: an unknown tool, and Helios is not called
             calls.clear()
             await mock.send({"toolCall": {"functionCalls": [
                 {"id": "h1", "name": "ask_hermes", "args": {"prompt": "check queue", "profile": "ops"}}]}})
             resp = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]
-            assert resp["id"] == "h1" and resp["name"] == "ask_hermes"
-            assert resp["response"]["result"]["reply"] == "hermes heard: check queue"
-            assert len(calls) == 1 and calls[0]["path"] == "/api/glasses-voice/turn"
-            assert calls[0]["body"]["agent"] == "hermes" and calls[0]["body"]["profile"] == "ops"
+            assert resp["id"] == "h1" and "unknown tool" in resp["response"]["result"]["error"]
+            assert calls == []
 
             # empty prompt returns error without hitting Helios
             calls.clear()
@@ -643,7 +641,7 @@ def test_ask_agy_and_ask_hermes_tools(stub, tmp_path):
             status_override["code"] = 502
             status_override["body"] = {"ok": False, "error": "agent offline"}
             await mock.send({"toolCall": {"functionCalls": [
-                {"id": "f1", "name": "ask_hermes", "args": {"prompt": "hi"}}]}})
+                {"id": "f1", "name": "ask_agy", "args": {"prompt": "hi"}}]}})
             resp = (await mock.expect("toolResponse"))["toolResponse"]["functionResponses"][0]
             assert "502" in resp["response"]["result"]["error"]
             assert "agent offline" in resp["response"]["result"]["error"]

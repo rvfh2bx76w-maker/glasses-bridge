@@ -8,3 +8,6 @@ Local.xcconfig
 server/config.json
 data/
 __pycache__/
+server/conductor.json
+server/*.bak
+server/*.bak-*

@@ -51,7 +51,7 @@ def test_intents_voice_helpers():
     assert intents.voice_new_chat("start a new conversation")
     assert not intents.voice_new_chat("what is new")
 
-    assert intents.voice_switch("switch to hermes") == "hermes"
+    assert intents.voice_switch("switch to hermes") is None   # Hermes is retired
     assert intents.voice_switch("hey talk to AGY") == "antigravity"
     assert intents.voice_switch("tell me about the weather") is None
 
@@ -188,15 +188,6 @@ def _voice_modules(endpoint="http://127.0.0.1:9999/api/glasses-voice"):
             "endpoint": endpoint,
             "photos": {"min": 0, "max": 0},
         },
-        "voice-hermes": {
-            "title": "Talk to Hermes",
-            "say": "talk to Hermes",
-            "mode": "live_voice",
-            "agent": "hermes",
-            "phrases": ["talk to hermes", "hermes"],
-            "endpoint": endpoint,
-            "photos": {"min": 0, "max": 0},
-        },
     }
 
 
@@ -230,14 +221,22 @@ def test_flow_converse_full_lifecycle():
     out, _ = s.flush()
     assert any(m["type"] == "say" and "Clean working tree." in m["payload"]["text"] for m in out)
 
-    # Switch mid-conversation to Hermes
+    # "Switch to Hermes" is now just words for Antigravity (Hermes is retired)
     s.on_speech("switch to hermes", True, seq=3)
     out, calls = s.flush()
+    assert calls[0][0] == "voice_turn" and calls[0][2]["text"] == "switch to hermes"
+    s.on_voice_reply("voice_turn", True, {"agent": "antigravity", "spoken": "Hermes is retired."})
+    s.flush()
+
+    # Re-pick Antigravity mid-conversation
+    s.on_speech("switch to agy", True, seq=4)
+    out, calls = s.flush()
     assert calls[0][0] == "voice_switch"
-    assert calls[0][2]["agent"] == "hermes"
-    s.on_voice_reply("voice_switch", True, {"agent": "hermes", "thread_title": "Orch", "spoken": "Connected to Hermes."})
+    assert calls[0][2]["agent"] == "antigravity"
+    assert any(m["type"] == "say" and "Switching to Antigravity." in m["payload"]["text"] for m in out)
+    s.on_voice_reply("voice_switch", True, {"agent": "antigravity", "thread_title": "AGY Main", "spoken": "Connected to Antigravity."})
     out, _ = s.flush()
-    assert any(m["type"] == "say" and "Connected to Hermes." in m["payload"]["text"] for m in out)
+    assert any(m["type"] == "say" and "Connected to Antigravity." in m["payload"]["text"] for m in out)
 
     # Poll speaks async updates
     clock.advance(s.s.converse_poll + 0.1)

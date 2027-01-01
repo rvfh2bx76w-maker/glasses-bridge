@@ -2,7 +2,7 @@
 
 The phone sends microphone audio (and live camera frames); this module relays them to Gemini Live and
 sends Gemini's spoken answer back. Gemini can also call five tools, which run here on EVO-X1:
-start_module, read_screen, get_status, ask_agy, ask_hermes, ask_claude.
+start_module, read_screen, get_status, ask_agy, ask_claude. (Hermes is retired.)
 
 iPhone -> EVO-X1 (wss://HOST/live)
   binary  0x01 + PCM16 16 kHz mono LE         microphone
@@ -34,10 +34,10 @@ DEFAULT_INSTRUCTION = (
     "replies short, natural, and conversational in your own voice: one or two sentences, no lists, "
     "no markdown. You can start the glasses modules list-it, list-a-pile, make-a-part and concierge "
     "with start_module, read text on a screen with read_screen, check current glasses state and "
-    "recent jobs with get_status, and talk to or dispatch work to Antigravity (ask_agy) or Hermes "
-    "(ask_hermes) on Mike's Helios workstation over Tailscale, or ask Claude about what he sees "
+    "recent jobs with get_status, and talk to or dispatch work to Antigravity (ask_agy) "
+    "on Mike's Helios workstation over Tailscale, or ask Claude about what he sees "
     "(ask_claude). When you relay an answer from "
-    "ask_agy, ask_hermes or ask_claude, summarize it naturally in your own voice. If you are unsure what he "
+    "ask_agy or ask_claude, summarize it naturally in your own voice. If you are unsure what he "
     "wants, ask one short question.")
 MODULES = ("list-it", "list-a-pile", "make-a-part", "concierge")
 NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -74,16 +74,6 @@ TOOLS = [{"functionDeclarations": [
                         "question": {"type": "STRING", "description": "Mike's question, in his words."}
                     },
                     "required": ["question"]}},
-    {"name": "ask_hermes",
-     "description": "Send a message or task to Hermes on Mike's Helios workstation over Tailscale "
-                    "and return its reply so you can speak it naturally.",
-     "parameters": {"type": "OBJECT",
-                    "properties": {
-                        "prompt": {"type": "STRING", "description": "What to ask or tell Hermes."},
-                        "profile": {"type": "STRING", "description": "Optional Hermes profile (defaults to orchestrator)."},
-                        "new_chat": {"type": "BOOLEAN", "description": "Start a new Hermes chat session first."}
-                    },
-                    "required": ["prompt"]}},
 ]}]
 
 
@@ -138,7 +128,7 @@ def call_helios_voice(agent, prompt, profile="", new_chat=False, session_key="",
         return {"error": "prompt is required"}, "empty prompt"
     live = live_config()
     turn_url = helios_voice_url(live)
-    label = "Hermes" if agent == "hermes" else "Antigravity"
+    label = "Antigravity"
     sess_key = session_key or f"gemini-live-{agent}"
     try:
         if new_chat:
@@ -327,12 +317,6 @@ class LiveBridge:
             question = str(args.get("question") or args.get("prompt") or "").strip()
             return await asyncio.get_running_loop().run_in_executor(
                 None, call_claude, question, self.fresh_frame())
-        if name == "ask_hermes":
-            prompt = str(args.get("prompt") or "").strip()
-            profile = str(args.get("profile") or "").strip()
-            new_chat = bool(args.get("new_chat"))
-            return await asyncio.get_running_loop().run_in_executor(
-                None, call_helios_voice, "hermes", prompt, profile, new_chat)
         return {"error": f"unknown tool '{str(name)[:40]}'"}, "unknown tool"
 
 
