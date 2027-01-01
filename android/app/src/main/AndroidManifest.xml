@@ -23,6 +23,8 @@
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
         <package android:name="com.tailscale.ipn" />
+        <!-- Meta AI: needed on Android 11+ to see that it's installed and to open it -->
+        <package android:name="com.facebook.stella" />
     </queries>
 
     <application

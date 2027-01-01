@@ -345,6 +345,15 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     val title = Bridge.state.value.modules[id] ?: id
     Bridge.update { it.copy(module = it.module.copy(starting = title)) }
     control.sendText(Envelope.build("cmd", JSONObject().put("name", "module").put("arg", id)))
+    // Never leave the tile spinning: if EVO-X1 doesn't pick it up, say so and free the tile.
+    scope.launch {
+      delay(MODULE_START_TIMEOUT_MS)
+      val m = Bridge.state.value.module
+      if (m.starting == title && m.phase == "idle") {
+        Bridge.update { it.copy(module = it.module.copy(starting = "")) }
+        problem("EVO-X1 didn't start $title. Tap the tile to try again.")
+      }
+    }
   }
 
   private fun sendCmd(name: String) {
@@ -761,6 +770,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       }
 
   companion object {
+    const val MODULE_START_TIMEOUT_MS = 20_000L
     const val ACTION_LIVE_TOGGLE = "live_toggle"
     const val ACTION_LIVE_START = "live_start"
     const val ACTION_LIVE_STOP = "live_stop"
