@@ -697,3 +697,110 @@ def test_frame_goes_stale():
     assert lb.fresh_frame() == b"x"
     lb.last_jpeg_at -= gemini_live.FRAME_MAX_AGE_S + 1
     assert lb.fresh_frame() is None
+
+
+def test_live_resumes_on_go_away_and_drop(stub, tmp_path):
+    """Gemini recycles or drops the connection: the bridge reconnects with the newest resumption
+    handle, the phone hears 'resumed' (not an error), and audio flows to the new connection."""
+    async def go():
+        mock = await MockGemini().start()
+        svc = make_service(stub, tmp_path, mock.url)
+        try:
+            phone, _ = await open_ready(svc, mock)
+            setup = (await mock.expect("setup"))["setup"]
+            assert setup["sessionResumption"] == {}
+            assert setup["contextWindowCompression"] == {"slidingWindow": {}}
+            await mock.send({"sessionResumptionUpdate": {"newHandle": "h1", "resumable": True}})
+
+            # goAway -> new connection carrying handle h1
+            await mock.send({"goAway": {"timeLeft": "10s"}})
+            setup2 = (await mock.expect("setup"))["setup"]
+            assert setup2["sessionResumption"] == {"handle": "h1"}
+            await phone.get("resumed")
+            assert mock.connections == 2
+
+            # an unannounced drop -> reconnect again, same conversation
+            await mock.send({"sessionResumptionUpdate": {"newHandle": "h2"}})
+            await asyncio.sleep(0.1)
+            mock.w.close()
+            setup3 = (await mock.expect("setup"))["setup"]
+            assert setup3["sessionResumption"] == {"handle": "h2"}
+            await phone.get("resumed")
+
+            # audio reaches the newest connection
+            await phone.binary(b"\x01" + b"\x00\x01" * 160)
+            rt = (await mock.expect("realtimeInput"))["realtimeInput"]
+            assert rt["audio"]["mimeType"] == "audio/pcm;rate=16000"
+            await phone.close()
+        finally:
+            svc.stop()
+            await mock.stop()
+    run(go())
+
+
+class RefusingGemini(MockGemini):
+    """Closes the socket when setup asks for session resumption, like a model that doesn't offer it."""
+
+    async def _handle(self, reader, writer):
+        req = await wsproto.read_request(reader)
+        if not req:
+            return
+        _, self.target, self.headers = req
+        await wsproto.handshake(writer, self.headers)
+        self.w = writer
+        self.connections += 1
+        try:
+            while True:
+                op, data = await wsproto.read_frame(reader)
+                if op == 0x8:
+                    break
+                msg = json.loads(data)
+                self.received.append(msg)
+                await self.inbox.put(msg)
+                if "setup" in msg:
+                    if "sessionResumption" in msg["setup"]:
+                        writer.write(wsproto.frame(0x8, (1007).to_bytes(2, "big") + b"unknown field"))
+                        await writer.drain()
+                        break
+                    await self.send({"setupComplete": {}}, binary=True)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            self.closed.set()
+            writer.close()
+
+
+def test_live_falls_back_when_resumption_refused(stub, tmp_path):
+    async def go():
+        mock = await RefusingGemini().start()
+        svc = make_service(stub, tmp_path, mock.url)
+        try:
+            phone, ready = await open_ready(svc, mock)
+            assert ready["model"] == "gemini-4-live"
+            setups = [m["setup"] for m in mock.received if "setup" in m]
+            assert "sessionResumption" in setups[0] and "sessionResumption" not in setups[-1]
+            assert mock.connections == 2
+            await phone.close()
+        finally:
+            svc.stop()
+            await mock.stop()
+    run(go())
+
+
+def test_live_closes_a_silent_phone(stub, tmp_path):
+    """A phone socket that goes quiet (no audio, no pings) is closed, and its Gemini session with it."""
+    async def go():
+        mock = await MockGemini().start()
+        svc = Service(stub, folder=tmp_path)
+        svc.env["GB_GEMINI_LIVE_URL"] = mock.url
+        svc.env["GEMINI_API_KEY"] = KEY
+        svc.env["GB_LIVE_PHONE_IDLE_S"] = "1.5"
+        svc.start()
+        try:
+            phone, _ = await open_ready(svc, mock)
+            await asyncio.wait_for(phone.closed.wait(), 6)
+            await asyncio.wait_for(mock.closed.wait(), 6)
+        finally:
+            svc.stop()
+            await mock.stop()
+    run(go())
