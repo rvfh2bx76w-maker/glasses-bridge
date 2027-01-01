@@ -189,6 +189,14 @@
       "models": [
         {
           "provider": "estate",
+          "model": "route:general"
+        },
+        {
+          "provider": "estate",
+          "model": "auto"
+        },
+        {
+          "provider": "estate",
           "model": "route:vision"
         }
       ]
