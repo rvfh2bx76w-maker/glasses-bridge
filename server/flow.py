@@ -719,7 +719,7 @@ class Session:
         elif ph == "describe":
             msg = "Listening to your description. Say done when finished."
         elif ph == "converse":
-            who = "Hermes" if self.voice_agent == "hermes" else "Antigravity"
+            who = "Antigravity"
             extra = f", thread {self.voice_thread_title}" if self.voice_thread_title else ""
             msg = f"Live voice with {who}{extra}. Say switch to switch agents, new chat, or hang up."
         elif ph == "working":
@@ -738,7 +738,7 @@ class Session:
             "choose": "Say " + self._choices() + ".",
             "capture": "Say photo, or press capture. Hold capture or say done when finished. Say scratch that to drop the last one.",
             "describe": "Just talk. Say done, or stop talking for a few seconds, when finished.",
-            "converse": "Talk normally. Say switch to Hermes, switch to Antigravity, new chat, repeat, or hang up.",
+            "converse": "Talk normally. Say new chat, repeat, or hang up.",
             "working": "Say status, or cancel.",
             "readback": "Say go, stop, later, repeat, or change the price to an amount.",
             "confirm_go": "Say yes to confirm, or no.",
@@ -858,7 +858,7 @@ class Session:
         if target:
             self.voice_agent = target
             self.voice_busy = True
-            label = "Hermes" if target == "hermes" else "Antigravity"
+            label = "Antigravity"
             self.say(f"Switching to {label}.")
             self.calls.append(("voice_switch", self.module, {
                 "session_key": self.voice_session_key,

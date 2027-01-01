@@ -176,10 +176,6 @@ VOICE_NEW_CHAT = (
     "new chat", "new conversation", "new thread", "fresh chat",
     "start a new chat", "start new chat", "start a new conversation",
 )
-VOICE_SWITCH_HERMES = (
-    "switch to hermes", "talk to hermes", "hand off to hermes", "ask hermes",
-    "connect to hermes", "change to hermes", "use hermes",
-)
 VOICE_SWITCH_AGY = (
     "switch to antigravity", "switch to agy", "talk to antigravity", "talk to agy",
     "hand off to antigravity", "hand off to agy", "ask antigravity", "ask agy",
@@ -206,10 +202,8 @@ def voice_new_chat(text: str) -> bool:
 
 
 def voice_switch(text: str):
-    """Return 'hermes', 'antigravity', or None for a mid-conversation switch."""
+    """Return 'antigravity' or None for a mid-conversation switch (Hermes is retired)."""
     t = _clean_voice_phrase(text)
-    if t in VOICE_SWITCH_HERMES:
-        return "hermes"
     if t in VOICE_SWITCH_AGY:
         return "antigravity"
     return None

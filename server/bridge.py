@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live  # noqa: E402
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 CONFIG = receiver.CONFIG
 HOST = os.environ.get("GB_HOST", CONFIG.get("host", "127.0.0.1"))
 PORT = int(os.environ.get("GB_PORT", CONFIG.get("port", 8796)))
