@@ -24,7 +24,9 @@ import com.mikebever.glassesbridge.R
 import com.mikebever.glassesbridge.audio.LiveAudio
 import com.mikebever.glassesbridge.audio.Speaker
 import com.mikebever.glassesbridge.capture.ShotSync
+import com.mikebever.glassesbridge.core.AiChatDetail
 import com.mikebever.glassesbridge.core.AiChoice
+import com.mikebever.glassesbridge.core.AiHub
 import com.mikebever.glassesbridge.core.Assist
 import com.mikebever.glassesbridge.core.AssistReply
 import com.mikebever.glassesbridge.core.Wav
@@ -116,6 +118,11 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
   private var liveRestarts = ArrayList<Long>()
   private var conductorSeqOpen = false
 
+  private data class ActiveVoiceChat(val source: String, val id: String, val assistant: String, val title: String)
+
+  @Volatile private var activeVoiceChat: ActiveVoiceChat? = null
+  private var aiReplyJob: Job? = null
+
   private var wakeLock: PowerManager.WakeLock? = null
   private var wifiLock: WifiManager.WifiLock? = null
   private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -147,7 +154,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
         // Keep the CPU (and so the server link's pings) awake while anything is going on: video,
         // Live, or a module that is waiting on an answer. Otherwise EVO-X1 drops the link after 45 s.
         holdLocks(glasses.videoWanted || liveWanted || listenMode != "off" ||
-            Bridge.state.value.module.phase != "idle")
+            activeVoiceChat != null || Bridge.state.value.module.phase != "idle")
         if (liveWanted) Bridge.update { it.copy(live = it.live.copy(speaking = liveAudio?.playing == true)) }
       }
     }
@@ -264,6 +271,13 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       ACTION_REFRESH -> scope.launch { refresh() }
       ACTION_SETTINGS -> settingsChanged()
       ACTION_RESTART_GLASSES -> glasses.restartSession()
+      ACTION_AI_REFRESH -> scope.launch(Dispatchers.IO) { refreshAiFeed() }
+      ACTION_AI_OPEN -> arg?.let { openAiChatArg(it) }
+      ACTION_AI_CLOSE -> Bridge.update { it.copy(aiHub = it.aiHub.copy(openChat = null, openLoading = false, error = "")) }
+      ACTION_AI_NEW -> arg?.let { createAiChatArg(it) }
+      ACTION_AI_REPLY -> arg?.let { replyAiChatArg(it) }
+      ACTION_AI_TALK -> arg?.let { startAiTalkArg(it) }
+      ACTION_AI_TALK_STOP -> stopActiveVoiceChat(speak = false)
     }
   }
 
@@ -466,6 +480,15 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       liveAudio?.flushPlayback()
       return
     }
+    val voiceChat = activeVoiceChat
+    if (voiceChat != null && event is InputEvent.Capture && event.pressType == CapturePressType.SHORT_PRESS) {
+      // Snap a glasses photo straight into the active AI voice chat.
+      scope.launch {
+        sendAiReply(voiceChat.source, voiceChat.id, "Look at this photo I just took with my glasses.",
+            takePhoto = true, assistant = voiceChat.assistant, speak = true)
+      }
+      return
+    }
     val p = JSONObject()
     when (event) {
       is InputEvent.Capture ->
@@ -497,6 +520,19 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
         }
         LocalCommand.STOP_LIVE -> return
         null -> Unit
+      }
+      val voiceChat = activeVoiceChat
+      if (voiceChat != null && listenMode == "off") {
+        val norm = LocalCommands.normalize(text)
+        if (norm == "stop talking" || norm == "end chat" || norm == "stop chat") {
+          stopActiveVoiceChat(speak = true)
+          return
+        }
+        scope.launch {
+          sendAiReply(voiceChat.source, voiceChat.id, text, takePhoto = false,
+              assistant = voiceChat.assistant, speak = true)
+        }
+        return
       }
     }
     if (isFinal && listenMode == "off" && Assist.addressed(text, assistChoices)) {
@@ -981,6 +1017,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       assistChoices = list
       Bridge.update { it.copy(assist = it.assist.copy(current = cur, choices = list)) }
     }
+    refreshAiFeed()
     if (!prefs.wakeWord) return
     val info = get("/wakeword.json")?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
     val phrase = info.optString("phrase", "")
@@ -1117,6 +1154,7 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
                         current = if (reply.switched) reply.who else it.assist.current,
                     ))
           }
+          withContext(Dispatchers.IO) { refreshAiFeed() }
         }
   }
 
@@ -1127,6 +1165,161 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
       assistChoices = list.ifEmpty { assistChoices }
       Bridge.update { it.copy(assist = it.assist.copy(current = cur)) }
     }
+  }
+
+  // ------------------------------------------------------------------ AI hub (projects, chats, follow-ups)
+
+  private fun refreshAiFeed() {
+    Bridge.update { it.copy(aiHub = it.aiHub.copy(loading = true, error = "")) }
+    val raw = get("/ai/chats")
+    if (raw == null) {
+      Bridge.update { it.copy(aiHub = it.aiHub.copy(loading = false, error = "Couldn't load chats from EVO-X1.")) }
+      return
+    }
+    val feed = AiHub.parseFeed(raw)
+    Bridge.update {
+      it.copy(
+          aiHub =
+              it.aiHub.copy(
+                  loading = false,
+                  heliosOnline = feed.heliosOnline,
+                  projects = feed.projects,
+                  chats = feed.chats,
+                  error = "",
+              ))
+    }
+  }
+
+  private fun openAiChatArg(arg: String) {
+    val parts = arg.split("|", limit = 2)
+    if (parts.size != 2) return
+    openAiChat(parts[0], parts[1])
+  }
+
+  private fun openAiChat(source: String, id: String) {
+    scope.launch(Dispatchers.IO) {
+      Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = true, error = "")) }
+      val raw = get("/ai/chats/$source/$id")
+      val detail = raw?.let { AiHub.parseDetail(it) }
+      if (detail == null) {
+        Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = false, error = "Couldn't open that chat.")) }
+      } else {
+        Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = false, openChat = detail, error = "")) }
+      }
+    }
+  }
+
+  private fun createAiChatArg(arg: String) {
+    val o = runCatching { JSONObject(arg) }.getOrNull() ?: return
+    val assistant = o.optString("assistant", "claude").ifBlank { "claude" }
+    val project = o.optString("project", "")
+    val title = o.optString("title", "")
+    scope.launch(Dispatchers.IO) {
+      Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = true, error = "")) }
+      val raw = post("/ai/chats", AiHub.createBody(assistant, project, title))
+      val detail = raw?.let { AiHub.parseDetail(it) }
+      if (detail == null) {
+        Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = false, error = "Couldn't start a new chat.")) }
+      } else {
+        Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = false, openChat = detail, error = "")) }
+        refreshAiFeed()
+      }
+    }
+  }
+
+  private fun replyAiChatArg(arg: String) {
+    val o = runCatching { JSONObject(arg) }.getOrNull() ?: return
+    val source = o.optString("source", "glasses")
+    val id = o.optString("id", "")
+    val text = o.optString("text", "")
+    val takePhoto = o.optBoolean("take_photo", false)
+    val assistant = o.optString("assistant", "")
+    val speak = o.optBoolean("speak", false)
+    if (id.isBlank() || text.isBlank()) return
+    scope.launch { sendAiReply(source, id, text, takePhoto, assistant, speak) }
+  }
+
+  private fun startAiTalkArg(arg: String) {
+    val o = runCatching { JSONObject(arg) }.getOrNull() ?: return
+    val source = o.optString("source", "glasses")
+    val id = o.optString("id", "")
+    val assistant = o.optString("assistant", "claude").ifBlank { "claude" }
+    val project = o.optString("project", "")
+    val title = o.optString("title", "")
+    scope.launch {
+      var targetSource = source
+      var targetId = id
+      if (targetId.isBlank()) {
+        Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = true, error = "")) }
+        val created =
+            withContext(Dispatchers.IO) {
+              post("/ai/chats", AiHub.createBody(assistant, project, title.ifBlank { "Talk to ${AiHub.appLabel(assistant)}" }))
+            }?.let { AiHub.parseDetail(it) }
+        if (created == null) {
+          Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = false, error = "Couldn't start ${AiHub.appLabel(assistant)} chat.")) }
+          return@launch
+        }
+        targetSource = created.source
+        targetId = created.id
+        Bridge.update { it.copy(aiHub = it.aiHub.copy(openLoading = false, openChat = created, error = "")) }
+        withContext(Dispatchers.IO) { refreshAiFeed() }
+      }
+      activeVoiceChat = ActiveVoiceChat(targetSource, targetId, assistant, title)
+      Bridge.update { it.copy(aiHub = it.aiHub.copy(activeVoiceChatKey = "$targetSource|$targetId")) }
+      if (assistant != "antigravity") useAi(assistant)
+      speaker.chime("listen")
+      speaker.say("Talking to ${AiHub.appLabel(assistant)}. Speak anytime, or press the capture button to send a photo.", interrupt = true)
+    }
+  }
+
+  private fun stopActiveVoiceChat(speak: Boolean) {
+    val had = activeVoiceChat != null
+    activeVoiceChat = null
+    Bridge.update { it.copy(aiHub = it.aiHub.copy(activeVoiceChatKey = "")) }
+    if (had && speak) speaker.say("Ended voice chat.", interrupt = true)
+  }
+
+  private suspend fun sendAiReply(
+      source: String,
+      id: String,
+      text: String,
+      takePhoto: Boolean,
+      assistant: String,
+      speak: Boolean,
+  ) {
+    if (aiReplyJob?.isActive == true) return
+    aiReplyJob =
+        scope.launch {
+          var jpeg: ByteArray? = null
+          val wantsVision = takePhoto || (assistant != "antigravity" && text.contains(Regex("\\b(look|see|this|photo|picture|read|holding|label|sign|screen)\\b", RegexOption.IGNORE_CASE)))
+          if (wantsVision && Bridge.state.value.glasses.connected) {
+            Bridge.update { it.copy(aiHub = it.aiHub.copy(replyBusy = "Taking glasses photo...", error = "")) }
+            jpeg = glasses.capturePhotoJpeg()
+          }
+          Bridge.update { it.copy(aiHub = it.aiHub.copy(replyBusy = "Waiting for ${AiHub.appLabel(assistant)}...", error = "")) }
+          val body = AiHub.replyBody(text = text, jpeg = jpeg, takePhoto = takePhoto && jpeg == null, assistant = assistant.ifBlank { null })
+          val raw = withContext(Dispatchers.IO) { post("/ai/chats/$source/$id/reply", body) }
+          val rep = raw?.let { AiHub.parseReply(it) } ?: com.mikebever.glassesbridge.core.AiReplyResult(error = "Couldn't reach EVO-X1.")
+          val line = rep.answer.ifBlank { rep.error }
+          if (speak && line.isNotBlank()) speaker.say(line, interrupt = true)
+          if (rep.error.isNotBlank()) {
+            Bridge.update { it.copy(aiHub = it.aiHub.copy(replyBusy = "", error = rep.error)) }
+          } else {
+            // Refresh chat detail and feed so the new messages and photos appear immediately.
+            val freshRaw = withContext(Dispatchers.IO) { get("/ai/chats/$source/$id") }
+            val freshDetail: AiChatDetail? = freshRaw?.let { AiHub.parseDetail(it) }
+            Bridge.update { st ->
+              st.copy(
+                  aiHub =
+                      st.aiHub.copy(
+                          replyBusy = "",
+                          error = "",
+                          openChat = freshDetail ?: st.aiHub.openChat,
+                      ))
+            }
+            withContext(Dispatchers.IO) { refreshAiFeed() }
+          }
+        }
   }
 
   // ------------------------------------------------------------------ summary for the notification
@@ -1152,6 +1345,13 @@ class BridgeEngine(private val ctx: Context, private val scope: CoroutineScope) 
     const val ACTION_REFRESH = "refresh"
     const val ACTION_SETTINGS = "settings"
     const val ACTION_RESTART_GLASSES = "restart_glasses"
+    const val ACTION_AI_REFRESH = "ai_refresh"
+    const val ACTION_AI_OPEN = "ai_open"
+    const val ACTION_AI_CLOSE = "ai_close"
+    const val ACTION_AI_NEW = "ai_new"
+    const val ACTION_AI_REPLY = "ai_reply"
+    const val ACTION_AI_TALK = "ai_talk"
+    const val ACTION_AI_TALK_STOP = "ai_talk_stop"
     const val NOTIFY_ALERT = 2
     private const val MAX_VIDEO_BACKLOG = 1_500_000L
   }

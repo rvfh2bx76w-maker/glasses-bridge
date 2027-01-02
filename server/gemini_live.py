@@ -21,7 +21,7 @@ sent in the x-goog-api-key header and never logged.
 """
 import asyncio, base64, json, os, re, ssl, time, urllib.error, urllib.request
 
-import logutil, wsproto, wsclient, router, assistant
+import ai_chats, logutil, wsproto, wsclient, router, assistant
 
 DEFAULT_URL = ("wss://generativelanguage.googleapis.com/ws/"
                "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
@@ -34,14 +34,15 @@ DEFAULT_INSTRUCTION = (
     "replies short, natural, and conversational in your own voice: one or two sentences, no lists, "
     "no markdown. You can start the glasses modules list-it, list-a-pile, make-a-part and concierge "
     "with start_module, read text on a screen with read_screen, check current glasses state and "
-    "recent jobs with get_status, and talk to or dispatch work to Antigravity (ask_agy) "
-    "on Mike's Helios workstation over Tailscale, or ask Claude about what he sees "
-    "(ask_claude). When you relay an answer from "
-    "ask_agy or ask_claude, summarize it naturally in your own voice. Mike can also have other AIs "
-    "answer: when he says 'ask Claude ...', 'ask GPT ...' or names another AI, call ask_ai with that AI "
-    "and speak its answer as that AI's. When he says 'use Claude' (or another AI) call set_ai; after that, "
-    "pass each question to ask_ai with that AI until he says to use Gemini again. If you are unsure what he "
-    "wants, ask one short question.")
+    "recent jobs with get_status, snap a fresh glasses photo on demand with take_photo, inspect "
+    "Mike's real projects with list_projects and recent chats with list_chats, and talk to or "
+    "dispatch work (including a glasses photo) to any Antigravity project or chat with ask_agy, "
+    "or ask Claude about what he sees (ask_claude). When you relay an answer from ask_agy or "
+    "ask_claude, summarize it naturally in your own voice. Mike can also have other AIs answer: "
+    "when he says 'ask Claude ...', 'ask GPT ...' or names another AI, call ask_ai with that AI "
+    "and speak its answer as that AI's. When he says 'use Claude' (or another AI) call set_ai; "
+    "after that, pass each question to ask_ai with that AI until he says to use Gemini again. "
+    "If you are unsure what he wants, ask one short question.")
 MODULES = ("list-it", "list-a-pile", "make-a-part", "concierge")
 NAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -58,13 +59,33 @@ TOOLS = [{"functionDeclarations": [
                     "spoken to Mike when it is ready."},
     {"name": "get_status",
      "description": "Current phase of the glasses, the active module, and the most recent jobs."},
+    {"name": "list_projects",
+     "description": "List Mike's real AI projects across Antigravity on Helios and recent coding sessions "
+                    "so you can see what he is working on and send updates to the right project."},
+    {"name": "list_chats",
+     "description": "List Mike's recent AI chats across Antigravity, Claude Code hooks, and saved glasses chats, "
+                    "ordered by last message time.",
+     "parameters": {"type": "OBJECT",
+                    "properties": {
+                        "project": {"type": "STRING", "description": "Optional project name filter."},
+                        "app": {"type": "STRING", "description": "Optional app filter (antigravity, claude, gemini)."},
+                        "limit": {"type": "INTEGER", "description": "Max chats to return (default 10)."}
+                    }}},
+    {"name": "take_photo",
+     "description": "Snap a fresh photo from Mike's Meta glasses right now (not tied to any module). "
+                    "Use when Mike says 'take a picture of this' or when you need a clear still to "
+                    "inspect or forward to a project."},
     {"name": "ask_agy",
-     "description": "Send a message or task to Antigravity (AGY) on Mike's Helios workstation over "
-                    "Tailscale and return its reply so you can speak it naturally.",
+     "description": "Send a message, task, or glasses photo to Antigravity (AGY) on Mike's Helios "
+                    "workstation—either the active thread, a named project, or a specific chat id—and "
+                    "return its reply so you can speak it naturally.",
      "parameters": {"type": "OBJECT",
                     "properties": {
                         "prompt": {"type": "STRING", "description": "What to ask or tell Antigravity."},
-                        "new_chat": {"type": "BOOLEAN", "description": "Start a new Antigravity chat thread first."}
+                        "project": {"type": "STRING", "description": "Optional project name or id (from list_projects)."},
+                        "conversation_id": {"type": "STRING", "description": "Optional chat id (from list_chats)."},
+                        "new_chat": {"type": "BOOLEAN", "description": "Start a new Antigravity chat thread first."},
+                        "include_photo": {"type": "BOOLEAN", "description": "Attach the latest glasses camera photo."}
                     },
                     "required": ["prompt"]}},
     {"name": "ask_claude",
@@ -343,9 +364,52 @@ class LiveBridge:
             jobs = [{k: j.get(k) for k in ("id", "module", "title", "status")} for j in b.book.list(5)]
             return {"phase": s.phase, "module": s.module, "waiting": b.book.needs(),
                     "recent_jobs": jobs, "answering_ai": assistant.current()}, f"phase {s.phase}"
+        if name == "list_projects":
+            feed = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: ai_chats.unified_feed(logutil.data_dir() / "chats.json"))
+            projs = [{"app": p["app"], "id": p.get("id", ""), "name": p["name"]}
+                     for p in feed["projects"][:15]]
+            return {"helios_online": feed["helios_online"], "projects": projs}, f"{len(projs)} projects"
+        if name == "list_chats":
+            pf = str(args.get("project") or "").strip() or None
+            af = str(args.get("app") or "").strip() or None
+            try:
+                lim = max(1, min(20, int(args.get("limit") or 10)))
+            except (TypeError, ValueError):
+                lim = 10
+            feed = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: ai_chats.unified_feed(logutil.data_dir() / "chats.json",
+                                                    project_filter=pf, app_filter=af, limit=lim))
+            chats = [{"id": c["id"], "app": c["app"], "project": c.get("project", ""),
+                      "title": c["title"], "updated": c.get("updated", 0)}
+                     for c in feed["chats"]]
+            return {"helios_online": feed["helios_online"], "chats": chats}, f"{len(chats)} chats"
+        if name == "take_photo":
+            try:
+                jpeg = await b.c.request_photo(15)
+                self.note_frame(jpeg)
+                return {"ok": True, "bytes": len(jpeg),
+                        "note": "Fresh glasses photo captured and ready to inspect or send to a project."}, "photo taken"
+            except RuntimeError as e:
+                frame = self.fresh_frame()
+                if frame:
+                    return {"ok": True, "bytes": len(frame), "from_stream": True,
+                            "note": "Used the latest live glasses frame."}, "used live frame"
+                return {"error": str(e)}, "photo failed"
         if name == "ask_agy":
             prompt = str(args.get("prompt") or "").strip()
             new_chat = bool(args.get("new_chat"))
+            project = str(args.get("project") or "").strip()
+            cid = str(args.get("conversation_id") or "").strip()
+            want_photo = bool(args.get("include_photo")) or assistant.wants_vision(prompt)
+            jpeg = self.fresh_frame() if want_photo else None
+            if project or cid or jpeg:
+                res = await asyncio.get_running_loop().run_in_executor(
+                    None, lambda: ai_chats.send_to_helios(
+                        prompt, conversation_id=cid or None, project=project or None,
+                        new_chat=new_chat, jpeg=jpeg))
+                summary = "asked Antigravity" if "error" not in res else "Antigravity error"
+                return res, summary
             return await asyncio.get_running_loop().run_in_executor(
                 None, call_helios_voice, "antigravity", prompt, "", new_chat)
         if name == "ask_claude":
@@ -388,6 +452,10 @@ class LiveSession:
         self.handle = None                  # newest session resumption handle from Gemini
         self.resuming = False               # the next setupComplete is a resume, not a new start
         self.resumes = []                   # monotonic times of recent reconnects
+        self.chat_id = None                 # saved glasses chat id for this Live session
+        self._turn_user = []                # buffered user transcription pieces for current turn
+        self._turn_model = []               # buffered model transcription pieces for current turn
+        self._turn_photo_saved = False
 
     # ------------------------------------------------------------------ phone side
     async def _phone(self, op, payload):
@@ -615,10 +683,16 @@ class LiveSession:
             for field, role in (("inputTranscription", "user"), ("outputTranscription", "model")):
                 tr = sc.get(field)
                 if isinstance(tr, dict) and tr.get("text"):
-                    await self.tell("transcript", role=role, text=tr["text"])
+                    txt = tr["text"]
+                    if role == "user":
+                        self._turn_user.append(txt)
+                    else:
+                        self._turn_model.append(txt)
+                    await self.tell("transcript", role=role, text=txt)
             if sc.get("interrupted"):
                 await self.tell("interrupted")
             if sc.get("turnComplete"):
+                self._flush_saved_turn()
                 await self.tell("turn_complete")
         tc = msg.get("toolCall")
         if isinstance(tc, dict) and tc.get("functionCalls"):
@@ -657,8 +731,30 @@ class LiveSession:
             else:
                 log(f"dropped {len(responses)} tool answer(s): the Gemini connection changed")
 
+    def _flush_saved_turn(self):
+        u = " ".join(self._turn_user).strip()
+        m = " ".join(self._turn_model).strip()
+        self._turn_user.clear()
+        self._turn_model.clear()
+        if not u and not m:
+            return
+        jpeg = None
+        if not self._turn_photo_saved:
+            jpeg = self.live.fresh_frame()
+            if jpeg:
+                self._turn_photo_saved = True
+        try:
+            saved = ai_chats.append_turn(
+                self.chat_id, u, m, assistant_name="gemini", model=self.model,
+                jpeg=jpeg, app="gemini-live")
+            if saved:
+                self.chat_id = saved["id"]
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ end
     async def shutdown(self):
+        self._flush_saved_turn()
         g, self.g, self.ready = self.g, None, False
         me = asyncio.current_task()
         for t in list(self.tasks):

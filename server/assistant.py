@@ -14,7 +14,7 @@ The current choice is kept in data/assistant.json so it survives a restart.
 import base64, json, re, threading, time
 from pathlib import Path
 
-import logutil, router
+import ai_chats, logutil, router
 
 _lock = threading.Lock()
 SYSTEM = ("You are {say}, answering a question Mike asked out loud while wearing camera glasses. "
@@ -25,7 +25,9 @@ TRANSCRIBE = ("Write down exactly what the speaker says in this clip, as plain t
               "If nobody speaks, reply with nothing.")
 # Questions that need to see: the phone takes a photo with the glasses before asking.
 _VISION = re.compile(r"\b(look(ing)?|see|seeing|this|these|those|in front|holding|read|reading|"
-                     r"what am i|what is it|what's it|identify|color|colour|how many|which one|sign|label|screen)\b")
+                     r"what am i|what is it|what's it|what is this|what's this|identify|color|colour|"
+                     r"how many|which one|sign|label|screen|take a picture|take a photo|snap a photo|"
+                     r"snap this|capture this|photo of)\b")
 _LEAD = re.compile(r"^(hey|ok|okay|so|um|uh|please)\s+")
 
 
@@ -73,6 +75,9 @@ def catalog():
                      "aliases": [a.lower() for a in spec.get("aliases", [])],
                      "vision": spec.get("vision", True) is not False,
                      "models": spec["models"]}
+    if "antigravity" not in out:
+        out["antigravity"] = {"say": "Antigravity", "aliases": ["agy", "anti gravity"],
+                              "vision": True, "models": [{"provider": "helios", "model": "antigravity"}]}
     return out
 
 
@@ -140,8 +145,8 @@ def wants_vision(question):
     return bool(_VISION.search(_norm(question)))
 
 
-def answer(question, jpeg=None, name=None):
-    """Ask one AI. -> {answer, assistant, say, model, saw_photo} or {error, assistant}."""
+def answer(question, jpeg=None, name=None, chat_id=None, project="", save=True):
+    """Ask one AI. -> {answer, assistant, say, model, saw_photo, chat_id?} or {error, assistant}."""
     cat = catalog()
     name = name if name in cat else current()
     if not name:
@@ -150,12 +155,29 @@ def answer(question, jpeg=None, name=None):
     question = (question or "").strip()
     if not question:
         return {"error": "I didn't catch a question.", "assistant": name}
+    if name == "antigravity":
+        res = ai_chats.send_to_helios(question, conversation_id=chat_id, project=project, jpeg=jpeg)
+        if "error" in res:
+            return {"error": res["error"], "assistant": name}
+        out = {"answer": (res.get("spoken") or res.get("reply") or "")[:1500], "assistant": name,
+               "say": spec["say"], "model": "antigravity", "saw_photo": bool(res.get("saw_photo"))}
+        if res.get("conversation_id"):
+            out["chat_id"] = res["conversation_id"]
+            out["source"] = "antigravity"
+        return out
     content = [{"type": "text", "text": question}]
     use_photo = bool(jpeg) and spec["vision"]
     if use_photo:
         content.insert(0, {"type": "image_url", "image_url": {
             "url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}})
-    msgs = [{"role": "system", "content": SYSTEM.format(say=spec["say"])}, {"role": "user", "content": content}]
+    msgs = [{"role": "system", "content": SYSTEM.format(say=spec["say"])}]
+    if chat_id:
+        prior = ai_chats.get_saved_chat(chat_id)
+        if prior:
+            for m in (prior.get("messages") or [])[-16:]:
+                if m.get("role") in ("user", "assistant") and m.get("text"):
+                    msgs.append({"role": m["role"], "content": m["text"]})
+    msgs.append({"role": "user", "content": content})
     last = None
     t0 = time.monotonic()
     for target in spec["models"]:
@@ -167,8 +189,20 @@ def answer(question, jpeg=None, name=None):
         if text:
             log(f"{name} answered via {target.get('provider')} {target.get('model')} in "
                 f"{time.monotonic() - t0:.1f} s ({'with' if use_photo else 'without'} a photo)")
-            return {"answer": text[:1500], "assistant": name, "say": spec["say"],
-                    "model": target.get("model"), "saw_photo": use_photo}
+            out = {"answer": text[:1500], "assistant": name, "say": spec["say"],
+                   "model": target.get("model"), "saw_photo": use_photo}
+            if save:
+                try:
+                    saved = ai_chats.append_turn(
+                        chat_id, question, out["answer"], assistant_name=name,
+                        model=str(target.get("model") or ""),
+                        jpeg=jpeg if use_photo else None, project=project, app=name)
+                    if saved:
+                        out["chat_id"] = saved["id"]
+                        out["source"] = "glasses"
+                except Exception:
+                    pass
+            return out
     log(f"{name} didn't answer ({last or 'empty'})")
     return {"error": f"{spec['say']} didn't answer just now.", "assistant": name}
 
@@ -182,9 +216,9 @@ def transcribe(wav):
     return (text or "").strip()
 
 
-def turn(text=None, wav=None, jpeg=None):
+def turn(text=None, wav=None, jpeg=None, chat_id=None, project="", force_assistant=None):
     """One spoken turn. Returns what the phone should do:
-        {heard, assistant, say, answer}            speak the answer
+        {heard, assistant, say, answer, chat_id?}  speak the answer
         {heard, need_photo: true, ...}             take a photo and send the same turn again with it
         {heard, error}                             speak the error
     """
@@ -206,16 +240,20 @@ def turn(text=None, wav=None, jpeg=None):
         return {"heard": "", "error": "I didn't catch anything."}
     kind, name, question = parse(heard)
     cat = catalog()
-    if kind == "use":
+    if kind == "use" and not force_assistant:
         set_current(name)
         say = cat[name]["say"]
         return {"heard": heard, "assistant": name, "say": say, "switched": True,
                 "answer": f"Okay, {say} will answer from now on."}
-    target = name or current()
+    target = (force_assistant if force_assistant in cat else None) or name or current()
     if target is None:
         return {"heard": heard, "error": "No AI is set up yet."}
-    if jpeg is None and cat[target]["vision"] and wants_vision(question):
+    q = question if kind == "ask" else heard
+    if jpeg is None and cat[target]["vision"] and wants_vision(q):
         return {"heard": heard, "assistant": target, "say": cat[target]["say"], "need_photo": True}
-    out = answer(question, jpeg, target)
+    if chat_id or project:
+        out = answer(q, jpeg, target, chat_id=chat_id, project=project)
+    else:
+        out = answer(q, jpeg, target)
     out["heard"] = heard
     return out

@@ -23,7 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live, assistant  # noqa: E402
+import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live, assistant, glasses_mcp, chat_list, ai_chats  # noqa: E402
 
 VERSION = "0.9.0"
 CONFIG = receiver.CONFIG
@@ -66,7 +66,8 @@ def speakable(text, limit=420):
 async def http(writer, code, ctype, body, extra=None):
     b = body.encode() if isinstance(body, str) else body
     reason = {200: "OK", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
-              405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large"}.get(code, "OK")
+              405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large",
+              502: "Bad Gateway"}.get(code, "OK")
     more = "".join(f"{k}: {v}\r\n" for k, v in (extra or {}).items())
     try:
         writer.write(f"HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(b)}\r\n"
@@ -327,6 +328,20 @@ class Bridge:
                     return await http(writer, 404, "text/plain", "not found")
                 ctype = "image/png" if f.suffix == ".png" else "image/jpeg"
                 return await http(writer, 200, ctype, f.read_bytes(), cors)
+            if p == "/chats.json":
+                return await http(writer, 200, "application/json",
+                                  json.dumps(chat_list.listing(DATA / "chats.json"), ensure_ascii=False), cors)
+            if p == "/ai/chats" or p.startswith("/ai/chats/"):
+                return await self.ai_chats_http(reader, writer, method, path, headers, cors)
+            if p == "/chats/touch":
+                if method != "POST" or headers.get("origin"):     # hooks only, never a web page
+                    return await http(writer, 405, "text/plain", "Use POST.\n")
+                try:
+                    body = json.loads(await read_body(reader, headers, 4096) or b"")
+                    done = chat_list.touch(DATA / "chats.json", body)
+                except ValueError:
+                    done = False
+                return await http(writer, 200 if done else 400, "application/json", json.dumps({"ok": done}))
             if p == "/assistant.json":
                 return await http(writer, 200, "application/json", json.dumps(assistant.choices()), cors)
             if p in ("/assistant/turn", "/assistant/use"):
@@ -402,9 +417,135 @@ class Bridge:
             jpeg = base64.b64decode(msg["photo_b64"]) if msg.get("photo_b64") else None
         except (ValueError, TypeError):
             return await reply(400, {"error": "Bad base64."})
+        if jpeg is None and msg.get("take_photo"):
+            try:
+                jpeg = await self.c.request_photo(15)
+            except RuntimeError as e:
+                return await reply(409, {"error": str(e)})
+        chat_id = str(msg.get("chat_id") or "").strip() or None
+        project = str(msg.get("project") or "").strip()
+        force_asst = str(msg.get("assistant") or "").strip().lower() or None
         out = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: assistant.turn(str(msg.get("text") or ""), wav, jpeg))
+            None, lambda: assistant.turn(str(msg.get("text") or ""), wav, jpeg,
+                                         chat_id=chat_id, project=project, force_assistant=force_asst))
         return await reply(200, out)
+
+    # ------------------------------------------------------------------ AI hub (saved + live chats)
+    async def ai_chats_http(self, reader, writer, method, full_path, headers, cors):
+        """Unified AI chats & projects API for the phone AI screen and follow-ups."""
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(full_path)
+        p = parsed.path.rstrip("/")
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        def reply(code, body):
+            return http(writer, code, "application/json", json.dumps(body, ensure_ascii=False), cors)
+
+        loop = asyncio.get_running_loop()
+        if p == "/ai/chats":
+            if method == "GET":
+                pf = (qs.get("project") or [""])[0] or None
+                af = (qs.get("app") or [""])[0] or None
+                include_helios = (qs.get("helios") or ["1"])[0] != "0"
+                feed = await loop.run_in_executor(
+                    None, lambda: ai_chats.unified_feed(
+                        DATA / "chats.json", include_helios=include_helios,
+                        project_filter=pf, app_filter=af))
+                feed["assistants"] = assistant.choices()
+                return await reply(200, feed)
+            if method == "POST":
+                body = await read_body(reader, headers, 32768)
+                if body is None:
+                    return await reply(413, {"error": "Too large."})
+                try:
+                    msg = json.loads(body or b"{}")
+                    if not isinstance(msg, dict):
+                        raise ValueError
+                except ValueError:
+                    return await reply(400, {"error": "Send JSON."})
+                asst = str(msg.get("assistant") or msg.get("app") or "gemini").strip().lower()
+                title = str(msg.get("title") or "").strip()
+                project = str(msg.get("project") or msg.get("project_id") or "").strip()
+                if asst == "antigravity":
+                    try:
+                        created = await loop.run_in_executor(
+                            None, lambda: ai_chats.create_helios_chat(project=project or None, title=title or None))
+                        return await reply(200, created)
+                    except Exception as e:
+                        return await reply(502, {"error": f"Could not create Antigravity chat: {type(e).__name__}"})
+                created = await loop.run_in_executor(
+                    None, lambda: ai_chats.create_chat(asst, title=title, project=project, app=asst))
+                return await reply(200, created)
+            return await reply(405, {"error": "Use GET or POST."})
+
+        parts = p.split("/")  # ["", "ai", "chats", source, cid, ...]
+        if len(parts) == 7 and parts[3] == "glasses" and parts[5] == "photo" and method == "GET":
+            f = ai_chats.photo_file(parts[4], parts[6])
+            if f is None:
+                return await http(writer, 404, "text/plain", "not found", cors)
+            ctype = "image/png" if f.suffix == ".png" else "image/jpeg"
+            return await http(writer, 200, ctype, f.read_bytes(), cors)
+
+        if len(parts) == 5 and method == "GET":
+            source, cid = parts[3], parts[4]
+            if source == "glasses":
+                chat = await loop.run_in_executor(None, lambda: ai_chats.get_saved_chat(cid))
+                return await (reply(200, chat) if chat else reply(404, {"error": "Chat not found."}))
+            if source == "antigravity":
+                try:
+                    chat = await loop.run_in_executor(None, lambda: ai_chats.fetch_helios_history(cid))
+                except Exception as e:
+                    return await reply(502, {"error": f"Could not reach Antigravity on Helios: {type(e).__name__}"})
+                return await (reply(200, chat) if chat else reply(404, {"error": "Chat not found."}))
+            return await reply(404, {"error": "Unknown chat source."})
+
+        if len(parts) == 6 and parts[5] == "reply" and method == "POST":
+            source, cid = parts[3], parts[4]
+            body = await read_body(reader, headers, ASSIST_MAX_BODY)
+            if body is None:
+                return await reply(413, {"error": "That clip or photo is too big."})
+            try:
+                msg = json.loads(body or b"{}")
+                if not isinstance(msg, dict):
+                    raise ValueError
+            except ValueError:
+                return await reply(400, {"error": "Send JSON."})
+            try:
+                wav = base64.b64decode(msg["audio_wav_b64"]) if msg.get("audio_wav_b64") else None
+                jpeg = base64.b64decode(msg["photo_b64"]) if msg.get("photo_b64") else None
+            except (ValueError, TypeError):
+                return await reply(400, {"error": "Bad base64."})
+            if jpeg is None and msg.get("take_photo"):
+                try:
+                    jpeg = await self.c.request_photo(15)
+                except RuntimeError as e:
+                    return await reply(409, {"error": str(e)})
+            text = str(msg.get("text") or "").strip()
+            if not text and wav:
+                try:
+                    text = await loop.run_in_executor(None, lambda: assistant.transcribe(wav))
+                except Exception:
+                    return await reply(200, {"heard": "", "error": "I couldn't hear that. Try again."})
+            if not text:
+                return await reply(400, {"error": "Send text or voice."})
+            if source == "antigravity":
+                res = await loop.run_in_executor(
+                    None, lambda: ai_chats.send_to_helios(text, conversation_id=cid, jpeg=jpeg))
+                res["heard"] = text
+                return await reply(200, res)
+            if source == "glasses":
+                existing = await loop.run_in_executor(None, lambda: ai_chats.get_saved_chat(cid))
+                if not existing:
+                    return await reply(404, {"error": "Chat not found."})
+                asst = str(msg.get("assistant") or existing.get("assistant") or "").strip().lower() or None
+                out = await loop.run_in_executor(
+                    None, lambda: assistant.answer(text, jpeg=jpeg, name=asst, chat_id=cid,
+                                                   project=existing.get("project", "")))
+                out["heard"] = text
+                return await reply(200, out)
+            return await reply(404, {"error": "Unknown chat source."})
+
+        return await reply(404, {"error": "Not found."})
 
     # ------------------------------------------------------------------ desk (SPG Glasses tab)
     def desk_summary(self):
@@ -510,8 +651,26 @@ class Bridge:
         if removed:
             log(f"upkeep: removed {removed} old session folders, {total / 1e9:.2f} GB kept")
 
+    def glasses_mcp(self):
+        """The connector for AI apps, or None until data/mcp_token has been made."""
+        token = glasses_mcp.read_token(DATA / "mcp_token")
+        if not token:
+            return None
+        keep = DATA / "mcp_photos"
+        return glasses_mcp.GlassesMcp(
+            token, lambda: self.c.request_photo(glasses_mcp.PHOTO_WAIT_S),
+            lambda: [(keep, "*.jpg"), (captures_dir(), "*"), (receiver.DATA, "*/photos/*.jpg")],
+            keep, VERSION, log)
+
     async def serve(self, host=HOST, port=PORT):
         self.loop = asyncio.get_running_loop()
+        mcp = self.glasses_mcp()
+        if mcp:
+            try:
+                self.mcp_server = await mcp.serve()
+                log(f"glasses connector on 127.0.0.1:{glasses_mcp.PORT}")
+            except OSError as e:
+                log(f"glasses connector not started: {e!r}")
         server = await asyncio.start_server(self.handle, host, port, limit=2 ** 20)
         self.port = server.sockets[0].getsockname()[1]
         self.loop.create_task(self.c.ticker())
