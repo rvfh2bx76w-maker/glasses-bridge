@@ -1,11 +1,14 @@
 """Per-module model router for the glasses conductor.
 
 models.json says, for each module and each job ("intent", "ask", ...), which models to try in order.
-A model is {provider, model}. Providers are OpenAI-compatible chat endpoints:
+A model is {provider, model}. Providers are OpenAI-compatible chat endpoints, except "anthropic", which is Claude's own Messages
+API ("api": "anthropic" in models.json):
 
   estate      Mike's estate LLM gateway on EVO-X1 (local models; Arch-Router picks with model "auto")
   openrouter  Claude and Gemini through OpenRouter; key read from the vault by name, never stored here
-  anthropic / gemini   direct APIs, used only if their key names are added to the vault
+  anthropic   Claude's own API, on the monthly API credits that come with Mike's Claude plan; skipped
+              when its key isn't in the vault or the credits are used up, so the next target answers
+  gemini      Google's own API; monthly Google AI plan credits apply on the billing side, no code needed
 
 Swap a module's model by editing models.json; the file is re-read when it changes.
 The talking itself (speech-to-text on the glasses, text-to-speech on the iPhone) never comes here,
@@ -42,9 +45,53 @@ def secret(name: str) -> str:
     return _keys[name]
 
 
+def _anthropic_blocks(content):
+    """OpenAI-style message content -> Messages API content blocks."""
+    if isinstance(content, str):
+        return content
+    out = []
+    for part in content:
+        if part["type"] == "text":
+            out.append({"type": "text", "text": part["text"]})
+        elif part["type"] == "image_url":
+            head, data = part["image_url"]["url"].split(",", 1)
+            media = head[len("data:"):].split(";")[0]
+            out.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
+        else:                           # e.g. input_audio: let the next target take it
+            raise ValueError(f"Claude's API can't take {part['type']}")
+    return out
+
+
+def _anthropic_chat(prov: dict, model: str, messages: list, max_tokens: int, timeout) -> str:
+    key = (secret(prov["key_secret"]) or "").strip()
+    if not key:
+        raise RuntimeError("no Claude API key in the vault")
+    # Thinking can't be turned off and counts against max_tokens, so leave it room and keep it low.
+    # No temperature: Claude's API rejects it.
+    body = {"model": model, "max_tokens": max_tokens + 2000, "output_config": {"effort": "low"},
+            "fallbacks": "default",
+            "messages": [{"role": m["role"], "content": _anthropic_blocks(m["content"])}
+                         for m in messages if m["role"] != "system"]}
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    if system:
+        body["system"] = system
+    req = urllib.request.Request(
+        prov["base"].rstrip("/") + "/messages", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "x-api-key": key,
+                 "anthropic-version": "2026-10-21", "anthropic-beta": "server-side-fallback-2026-07-01"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        out = json.loads(r.read())
+    text = "".join(b.get("text", "") for b in out.get("content", []) if b.get("type") == "text")
+    if out.get("stop_reason") == "refusal" or not text.strip():
+        raise RuntimeError(f"Claude gave no answer ({out.get('stop_reason')})")
+    return text
+
+
 def chat(target: dict, messages: list, max_tokens=200, timeout=None) -> str:
     cfg = config()
     prov = cfg["providers"][target["provider"]]
+    if prov.get("api") == "anthropic":
+        return _anthropic_chat(prov, target["model"], messages, max_tokens, timeout or prov.get("timeout", 30))
     headers = {"Content-Type": "application/json"}
     if prov.get("key_secret"):
         headers["Authorization"] = "Bearer " + secret(prov["key_secret"])

@@ -88,7 +88,7 @@ def test_turn_switch_ask_and_photo(models, monkeypatch):
     assert assistant.current() == "claude"           # kept in data/assistant.json
 
     out = assistant.turn("how far is the moon")
-    assert out["assistant"] == "claude" and out["answer"].startswith("answer from anthropic/")
+    assert out["assistant"] == "claude" and out["answer"] == "answer from claude-sonnet-5-6"   # Claude's own API first
     out = assistant.turn("ask GPT how far is the moon")
     assert out["assistant"] == "gpt" and "openai/" in out["answer"]
     assert assistant.current() == "claude"           # a one-off ask doesn't switch
@@ -101,7 +101,7 @@ def test_turn_switch_ask_and_photo(models, monkeypatch):
 
 def test_first_model_fails_second_answers(models, monkeypatch):
     def fake_chat(target, msgs, **kw):
-        if target["model"] == "anthropic/claude-sonnet-5.6":
+        if target["model"] in ("claude-sonnet-5-6", "anthropic/claude-sonnet-5.6"):
             raise OSError("down")
         return "fallback answer"
     monkeypatch.setattr(router, "chat", fake_chat)

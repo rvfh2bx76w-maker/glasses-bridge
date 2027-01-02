@@ -151,7 +151,7 @@ def test_live_end_to_end(stub, tmp_path):
             await c.send("hello", {"app": "test", "capabilities": {}})
             w = await c.expect(lambda m: m["type"] == "welcome")
             assert "live" in w["payload"]["features"]
-            assert w["payload"]["server_version"] == "0.8.0"
+            assert w["payload"]["server_version"] == "0.9.0"
             code, body = await http_get(svc.port, "/health", LOGIN)
             assert json.loads(body)["live"] == {"active": False}
             code, body = await http_get(svc.port, "/health")            # anyone: no detail
