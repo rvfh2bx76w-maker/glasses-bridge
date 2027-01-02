@@ -5,7 +5,7 @@
 #
 # On: makes a secret key, restarts the bridge, and publishes ONLY 127.0.0.1:8799 to the
 # internet with Tailscale Funnel. The key goes to the clipboard, never to the screen.
-param([switch]$Off, [int]$Port = 8443)
+param([switch]$Off, [int]$Port = 10000)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $keyFile = Join-Path $repo "data\mcp_token"
@@ -29,7 +29,7 @@ if ($Off) {
 # Never turn a private tailnet page on that port into a public one.
 $serve = (& $ts serve status --json | Out-String) | ConvertFrom-Json
 if ($serve.TCP -and $serve.TCP."$Port" -and -not (Test-Path $keyFile)) {
-    throw "Port $Port already serves something on this PC. Pick another: -Port 10000"
+    throw "Port $Port already serves something on this PC. Pick another Funnel port (443, 8443, or 10000)."
 }
 if (-not (Test-Path $keyFile)) {
     $bytes = New-Object byte[] 32
