@@ -30,6 +30,12 @@
         <package android:name="com.tailscale.ipn" />
         <!-- Meta AI: needed on Android 11+ to see that it's installed and to open it -->
         <package android:name="com.facebook.stella" />
+        <!-- Subscription AI apps and Chrome Remote Desktop launched from the AI screen -->
+        <package android:name="com.google.android.apps.antigravity" />
+        <package android:name="com.anthropic.claude" />
+        <package android:name="com.anthropic.aibo" />
+        <package android:name="com.google.android.apps.bard" />
+        <package android:name="com.google.chromeremotedesktop" />
     </queries>
 
     <application

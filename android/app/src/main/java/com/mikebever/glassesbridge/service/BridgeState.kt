@@ -104,6 +104,18 @@ data class ServerUi(
     val version: String = "",
 )
 
+data class AiHubUi(
+    val loading: Boolean = false,
+    val heliosOnline: Boolean = false,
+    val projects: List<com.mikebever.glassesbridge.core.AiProject> = emptyList(),
+    val chats: List<com.mikebever.glassesbridge.core.AiChatSummary> = emptyList(),
+    val openChat: com.mikebever.glassesbridge.core.AiChatDetail? = null,
+    val openLoading: Boolean = false,
+    val replyBusy: String = "",
+    val activeVoiceChatKey: String = "",
+    val error: String = "",
+)
+
 data class UiState(
     val running: Boolean = false,
     val control: LinkStatus = LinkStatus.OFF,
@@ -116,6 +128,7 @@ data class UiState(
     val module: ModuleUi = ModuleUi(),
     val assist: AssistUi = AssistUi(),
     val shots: ShotsUi = ShotsUi(),
+    val aiHub: AiHubUi = AiHubUi(),
     val modules: Map<String, String> = emptyMap(),
     val listen: String = "off",
     val error: String = "",

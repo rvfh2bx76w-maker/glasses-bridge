@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.types.Permission
+import com.mikebever.glassesbridge.core.AiHub
 import com.mikebever.glassesbridge.core.Fix
 import com.mikebever.glassesbridge.core.MetaAiWords
 import com.mikebever.glassesbridge.core.ServerUrl
@@ -79,6 +80,10 @@ class MainActivity : ComponentActivity() {
                     BridgeService.send(this@MainActivity, BridgeEngine.ACTION_RESTART_GLASSES)
 
                 override fun refresh() = this@MainActivity.refresh()
+
+                override fun openApp(pkg: String) = this@MainActivity.openApp(pkg)
+
+                override fun aiAction(action: String, arg: String?) = BridgeService.send(this@MainActivity, action, arg)
               },
       )
     }
@@ -120,6 +125,14 @@ class MainActivity : ComponentActivity() {
 
   private fun refresh() {
     Dat.init(this)
+    val aiPkgs =
+        listOf(
+            AiHub.ANTIGRAVITY.pkg,
+            AiHub.GEMINI.pkg,
+            AiHub.CLAUDE.pkg,
+            AiHub.CLAUDE_DUET.pkg,
+            AiHub.REMOTE_DESKTOP.pkg,
+        ).filter { Dat.installed(this, it) }.toSet()
     phone.value =
         PhoneChecks(
             bluetooth = Dat.bluetoothGranted(this),
@@ -127,6 +140,7 @@ class MainActivity : ComponentActivity() {
             notifications = Build.VERSION.SDK_INT < 33 || granted(Manifest.permission.POST_NOTIFICATIONS),
             metaAi = Dat.metaAiInstalled(this),
             tailscale = Dat.installed(this, TAILSCALE),
+            installedApps = aiPkgs,
             stamp = System.nanoTime(),
         )
     if (Bridge.state.value.running) {

@@ -168,7 +168,8 @@ def test_live_end_to_end(stub, tmp_path):
             assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
             assert "Mike" in setup["systemInstruction"]["parts"][0]["text"]
             names = {f["name"] for f in setup["tools"][0]["functionDeclarations"]}
-            assert names == {"start_module", "read_screen", "get_status", "ask_agy", "ask_claude", "ask_ai", "set_ai"}
+            assert names == {"start_module", "read_screen", "get_status", "list_projects", "list_chats",
+                             "take_photo", "ask_agy", "ask_claude", "ask_ai", "set_ai"}
             ready = await phone.get("ready")
             assert ready["model"] == "gemini-4-live" and ready["voice"] == "Aoede"
             assert mock.headers.get("x-goog-api-key") == KEY
