@@ -24,7 +24,7 @@ TOOLS = [
      "description": "Take a photo right now through Mike's Meta glasses and return it. "
                     "Use when Mike asks you to look at something in front of him.",
      "inputSchema": {"type": "object", "properties": {}},
-     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},   # fires a camera
     {"name": "latest_photos",
      "description": "Return the newest photos already taken on Mike's glasses or phone and received by "
                     "the bridge. Use when Mike says he just snapped a picture. Check the time given "

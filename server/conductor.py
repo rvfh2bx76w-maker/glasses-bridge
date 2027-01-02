@@ -110,6 +110,8 @@ class Conductor:
         """Ask the phone for one still from the glasses and wait for it."""
         if self.writer is None:
             raise RuntimeError("The glasses app on the phone isn't connected, so no photo was taken.")
+        if self.session.phase in ("capture", "choose"):   # its photos belong to that job
+            raise RuntimeError("A glasses job is taking photos right now. Finish or cancel it, then ask again.")
         f = asyncio.get_running_loop().create_future()
         first = not self.photo_waiters
         self.photo_waiters.append(f)

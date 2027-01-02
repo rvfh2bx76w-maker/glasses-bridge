@@ -45,4 +45,5 @@ $name = ((& $ts status --json | Out-String) | ConvertFrom-Json).Self.DNSName.Tri
 Set-Clipboard ("Bearer " + (Get-Content $keyFile -Raw).Trim())
 Say "on. In claude.ai add a custom connector:"
 Say "  URL:    https://${name}:$Port/mcp"
-Say "  Header: Authorization   (its value is on your clipboard now)"
+Say "  Under Request headers: Authorization, then paste (it is on your clipboard)."
+Say "  If the form adds the word Bearer by itself, delete the one you pasted."

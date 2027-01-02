@@ -92,6 +92,19 @@ def test_requested_photo_goes_to_the_asker_not_a_job():
     asyncio.run(go())
 
 
+def test_a_job_taking_photos_keeps_the_camera():
+    async def go():
+        c = conductor.Conductor()
+        c.writer, c.session.phase = object(), "capture"
+        try:
+            await c.request_photo(1)
+        except RuntimeError as e:
+            assert "job" in str(e)
+        else:
+            raise AssertionError("took a photo during a job")
+    asyncio.run(go())
+
+
 def test_short_token_does_not_start_it(tmp_path):
     (tmp_path / "mcp_token").write_text("short")
     assert glasses_mcp.read_token(tmp_path / "mcp_token") == ""
