@@ -23,7 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live, assistant  # noqa: E402
+import logutil, wsproto, receiver, conductor, jobs, desk, gemini_live, assistant, glasses_mcp, chat_list  # noqa: E402
 
 VERSION = "0.9.0"
 CONFIG = receiver.CONFIG
@@ -327,6 +327,18 @@ class Bridge:
                     return await http(writer, 404, "text/plain", "not found")
                 ctype = "image/png" if f.suffix == ".png" else "image/jpeg"
                 return await http(writer, 200, ctype, f.read_bytes(), cors)
+            if p == "/chats.json":
+                return await http(writer, 200, "application/json",
+                                  json.dumps(chat_list.listing(DATA / "chats.json"), ensure_ascii=False), cors)
+            if p == "/chats/touch":
+                if method != "POST" or headers.get("origin"):     # hooks only, never a web page
+                    return await http(writer, 405, "text/plain", "Use POST.\n")
+                try:
+                    body = json.loads(await read_body(reader, headers, 4096) or b"")
+                    done = chat_list.touch(DATA / "chats.json", body)
+                except ValueError:
+                    done = False
+                return await http(writer, 200 if done else 400, "application/json", json.dumps({"ok": done}))
             if p == "/assistant.json":
                 return await http(writer, 200, "application/json", json.dumps(assistant.choices()), cors)
             if p in ("/assistant/turn", "/assistant/use"):
@@ -510,8 +522,26 @@ class Bridge:
         if removed:
             log(f"upkeep: removed {removed} old session folders, {total / 1e9:.2f} GB kept")
 
+    def glasses_mcp(self):
+        """The connector for AI apps, or None until data/mcp_token has been made."""
+        token = glasses_mcp.read_token(DATA / "mcp_token")
+        if not token:
+            return None
+        keep = DATA / "mcp_photos"
+        return glasses_mcp.GlassesMcp(
+            token, lambda: self.c.request_photo(glasses_mcp.PHOTO_WAIT_S),
+            lambda: [(keep, "*.jpg"), (captures_dir(), "*"), (receiver.DATA, "*/photos/*.jpg")],
+            keep, VERSION, log)
+
     async def serve(self, host=HOST, port=PORT):
         self.loop = asyncio.get_running_loop()
+        mcp = self.glasses_mcp()
+        if mcp:
+            try:
+                self.mcp_server = await mcp.serve()
+                log(f"glasses connector on 127.0.0.1:{glasses_mcp.PORT}")
+            except OSError as e:
+                log(f"glasses connector not started: {e!r}")
         server = await asyncio.start_server(self.handle, host, port, limit=2 ** 20)
         self.port = server.sockets[0].getsockname()[1]
         self.loop.create_task(self.c.ticker())

@@ -1,0 +1,4 @@
+{"hooks": {
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python \"${CLAUDE_PLUGIN_ROOT}/hook.py\" claude-code", "timeout": 5}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": "python \"${CLAUDE_PLUGIN_ROOT}/hook.py\" claude-code", "timeout": 5}]}]
+}}

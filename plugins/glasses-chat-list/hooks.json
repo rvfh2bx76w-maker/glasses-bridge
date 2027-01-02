@@ -1,0 +1,4 @@
+{"glasses-chat-list": {
+  "PreInvocation": [{"type": "command", "command": "python ./hook.py antigravity", "timeout": 5}],
+  "Stop": [{"type": "command", "command": "python ./hook.py antigravity --stop", "timeout": 5}]
+}}

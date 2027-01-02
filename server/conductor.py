@@ -72,6 +72,7 @@ class Conductor:
     def __init__(self):
         self.session = flow.Session(modules())
         self.writer = None
+        self.photo_waiters = []      # request_photo() callers waiting for the next still
         self.phone = None            # hello payload
         self.history = []            # last 50 messages both ways, for the status page
         self.lock = asyncio.Lock()
@@ -104,6 +105,26 @@ class Conductor:
             await w.drain()
         except (ConnectionError, RuntimeError):
             self.writer = None
+
+    async def request_photo(self, timeout):
+        """Ask the phone for one still from the glasses and wait for it."""
+        if self.writer is None:
+            raise RuntimeError("The glasses app on the phone isn't connected, so no photo was taken.")
+        if self.session.phase in ("capture", "choose"):   # its photos belong to that job
+            raise RuntimeError("A glasses job is taking photos right now. Finish or cancel it, then ask again.")
+        f = asyncio.get_running_loop().create_future()
+        first = not self.photo_waiters
+        self.photo_waiters.append(f)
+        if first:
+            await self.send("capture", {"action": "photo"})
+        try:
+            return await asyncio.wait_for(f, timeout)
+        except asyncio.TimeoutError:
+            raise RuntimeError("The glasses didn't send a photo in time. Check they are on and "
+                               "connected in the Glasses Bridge app.") from None
+        finally:
+            if f in self.photo_waiters:
+                self.photo_waiters.remove(f)
 
     def note(self, direction, type_, payload):
         brief = {k: v for k, v in payload.items() if k not in ("data_b64",)} if isinstance(payload, dict) else payload
@@ -278,6 +299,12 @@ class Conductor:
 
     async def on_binary(self, data: bytes):
         if len(data) < 10 or data[0] != 3:
+            return
+        if self.photo_waiters:      # asked for by an AI app, so not part of any job
+            for f in self.photo_waiters:
+                if not f.done():
+                    f.set_result(data[10:])
+            self.photo_waiters = []
             return
         async with self.lock:
             took = self.session.on_photo(data[10:])
