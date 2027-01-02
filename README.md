@@ -79,6 +79,12 @@ the stacked picture. The models are set per module in `server/models.json`
 fallback; on real monitors it gave mostly garbage. If no new frames arrive after
 the tap, the receiver uses the last second of video it already had.
 
+Which account answers: Claude goes through Anthropic's own API first, on the
+monthly API credits that come with the Claude plan (vault key
+`ANTHROPIC_API_KEY`), and falls back to OpenRouter when the key is
+missing or the credits are used up. Gemini uses the `GEMINI_API_KEY`; Google AI
+plan credits apply to it once they are claimed onto that key's billing account.
+
 Trigger it hands-free: double-tap the glasses touchpad and say "read the screen" (also "read this", "what does it say"), or tell Siri "Read the screen with Glasses Bridge". The **Read screen** button in the app and on the page at `/` do the same.
 Hold your head still for the 2 seconds. Results: the page (text + stacked
 picture), `/screen/status.json`, `/screen/stack.png`, `/screen/text.txt`, the app,
