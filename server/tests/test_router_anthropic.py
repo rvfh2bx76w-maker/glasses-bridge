@@ -20,7 +20,7 @@ def _run(monkeypatch, replies, key="k"):
         return io.BytesIO(json.dumps(reply).encode())
 
     monkeypatch.setattr(router.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(router, "secret", lambda name: key if name == "GLASSES_ANTHROPIC_API_KEY" else "or")
+    monkeypatch.setattr(router, "secret", lambda name: key if name == "ANTHROPIC_API_KEY" else "or")
     router._cache["mtime"] = None
     text, target = router.run("live", "ask_claude", MSGS, max_tokens=400)
     return text, target, seen

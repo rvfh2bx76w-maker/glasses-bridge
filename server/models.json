@@ -13,7 +13,7 @@
     "anthropic": {
       "api": "anthropic",
       "base": "https://api.anthropic.com/v1",
-      "key_secret": "GLASSES_ANTHROPIC_API_KEY",
+      "key_secret": "ANTHROPIC_API_KEY",
       "timeout": 30
     },
     "openrouter": {

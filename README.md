@@ -81,7 +81,7 @@ the tap, the receiver uses the last second of video it already had.
 
 Which account answers: Claude goes through Anthropic's own API first, on the
 monthly API credits that come with the Claude plan (vault key
-`GLASSES_ANTHROPIC_API_KEY`), and falls back to OpenRouter when the key is
+`ANTHROPIC_API_KEY`), and falls back to OpenRouter when the key is
 missing or the credits are used up. Gemini uses the `GEMINI_API_KEY`; Google AI
 plan credits apply to it once they are claimed onto that key's billing account.
 
